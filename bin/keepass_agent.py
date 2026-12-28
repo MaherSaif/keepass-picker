@@ -2,10 +2,8 @@
 """Session agent for keepass-picker.
 
 Holds one KeePass database unlocked by supervising an interactive
-`keepassxc-cli open` child over a pty. The master password lives only in that
-child's memory, where ptrace_scope=1 protects it -- the same boundary KeePassXC
-itself relies on. It is never written to disk, never placed in argv, and never
-stored anywhere that serves it back to a caller.
+`keepassxc-cli open` child over a pty. Pinentry and the agent handle the
+master password during unlock; it is never placed in argv or served to clients.
 
 The agent listens on an AF_UNIX socket only (mode 0600, in a 0700 directory).
 That is a local file, not a network socket: nothing here opens a port.
@@ -14,10 +12,8 @@ Contract with callers, and the reason the agent exists at all:
 
     THE AGENT NEVER RETURNS A SECRET OVER THE SOCKET.
 
-`search` returns entry paths. `insert` fetches the value and performs the paste
-itself. So the worst a hostile same-user process can do is trigger a paste into
-the focused window -- it cannot dump the vault. See
-docs/thoughts/2026-09-04-unlock-model-decision.md.
+Search returns metadata. Delivery requires separate approval and a verified
+window. The socket does not isolate processes running under the same UID.
 """
 
 import ctypes
@@ -40,6 +36,7 @@ import time
 import fcntl
 
 import keepass_rank as rank
+from keepass_lock import LockMonitor
 
 APP = "keepass-picker"
 
@@ -49,7 +46,9 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07")
 
 DEFAULTS = {
     "database": "",
-    "idle_timeout": 900,      # seconds of inactivity before the vault re-locks
+    "idle_timeout": 300,
+    "absolute_timeout": 1800,
+    "clipboard_fallback": False,
     "pre_type_delay": 0.15,
     "paste_key": "shift+Insert",
     "max_results": 60,        # applied AFTER ranking, never before
@@ -57,11 +56,8 @@ DEFAULTS = {
     # here: they hold PINs, PUKs, API keys and recovery codes, and nothing in
     # the picker's UI ever asks for them. Widen it only if you mean to.
     "allowed_fields": ["UserName", "Password"],
-    # keepassxc-cli's search covers notes and cannot be told not to. This
-    # cannot un-search them, but it drops the results, so nothing over the
-    # socket ever confirms that a string appears in a note.
-    "search_notes": True,
-    "frecency": True,         # remember what you use, to order what you see
+    "search_notes": False,
+    "frecency": False,
     "fill_sequence": "{USERNAME}{TAB}{PASSWORD}",
     "fill_step_delay": 0.12,
     "pinentry": "",           # blank picks the best available; see ask_password
@@ -107,7 +103,10 @@ def validate_config(cfg):
 
     number("pre_type_delay", 0.0, MAX_DELAY)
     number("fill_step_delay", 0.0, MAX_DELAY)
-    number("idle_timeout", 0.0, 86400.0 * 7)
+    number("idle_timeout", 1.0, 86400.0 * 7)
+    number("absolute_timeout", 1.0, 86400.0 * 7)
+    for key in ("clipboard_fallback", "search_notes", "frecency"):
+        cfg[key] = cfg.get(key) is True
     number("max_results", 1, 1000)
     cfg["max_results"] = int(cfg["max_results"])
     for key in ("database", "paste_key", "fill_sequence", "pinentry",
@@ -188,6 +187,10 @@ def log(msg):
 
 class LockedError(Exception):
     """The vault is not open."""
+
+
+class MissingEntry(LockedError):
+    """An entry disappeared between search and delivery."""
 
 
 class Vault:
@@ -274,6 +277,11 @@ class Vault:
             raise LockedError(f"keepassxc-cli is not installed in {SYSTEM_BIN}")
 
         master, slave = pty.openpty()
+        # Disable echo before the child starts: never rely on prompt timing to
+        # keep the password out of the output stream.
+        attrs = termios.tcgetattr(slave)
+        attrs[3] &= ~(termios.ECHO | termios.ECHONL)
+        termios.tcsetattr(slave, termios.TCSANOW, attrs)
         # A wide pty keeps readline from redisplaying long input across lines.
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 4096, 0, 0))
         self.proc = subprocess.Popen(
@@ -285,7 +293,13 @@ class Vault:
         self.master = master
 
         self._read(3.0, quiet_for=0.2)            # the password prompt
-        os.write(self.master, password.encode() + b"\n")
+        try:
+            self._write_password(password)
+        except Exception:
+            self._teardown()
+            raise
+        finally:
+            del password
 
         # Wait for the shell prompt, not for a fixed slice of time. A real vault
         # is an Argon2 KDF against a file that may live on a network mount, so
@@ -319,6 +333,29 @@ class Vault:
         self.prompt = tail[-1] if tail else "> "
         self.opened_at = time.time()
         log(f"unlocked {os.path.basename(self.database)}")
+
+    def _write_password(self, password):
+        """Consume a mutable UTF-8 password; strings remain supported for callers.
+
+        Python cannot promise secure allocation or erase caller-owned strings.
+        The pinentry path avoids those strings and wipes its buffer immediately
+        after the write, before waiting for the database KDF.
+        """
+        secret = password if isinstance(password, bytearray) else bytearray(password, "utf-8")
+        try:
+            if any(ch in secret for ch in (0, 10, 13)):
+                raise LockedError("master password contains an unsupported line break or NUL")
+            with memoryview(secret) as view:
+                sent = 0
+                while sent < len(view):
+                    count = os.write(self.master, view[sent:])
+                    if count <= 0:
+                        raise LockedError("could not send master password")
+                    sent += count
+            os.write(self.master, b"\n")
+        finally:
+            for i in range(len(secret)):
+                secret[i] = 0
 
     def lock(self):
         if self.proc is None:
@@ -387,9 +424,8 @@ class Vault:
     def meta(self, entry):
         """UserName and URL for one entry, for display.
 
-        These two and no others. Notes are searched by keepassxc-cli but are
-        never fetched: they hold PINs, PUKs and recovery codes, and the picker
-        has no business putting those anywhere.
+        These two and no others. Notes are never fetched: they hold PINs, PUKs
+        and recovery codes, and the picker has no business putting those anywhere.
 
         One attribute per round-trip: `show -a UserName -a URL` prints both as
         consecutive lines, so a username containing a line break would have
@@ -411,7 +447,7 @@ class Vault:
         out = self.run(f"show -a {kpquote(name)} -- {kpquote(entry)}")
         for ln in out:
             if "Could not find entry with path" in ln:
-                raise LockedError(f"no such entry: {entry}")
+                raise MissingEntry(f"no such entry: {entry}")
             if ln.startswith(("Unknown command", "Unknown option", "ERROR:", "Usage:")):
                 raise LockedError("keepassxc-cli rejected the request")
         value = "\n".join(out).strip("\n")
@@ -695,24 +731,56 @@ def ask_password(database, preferred=None, cfg=None):
         # Half-size under XWayland on a scaled monitor. See wayland_env.
         env.update(wayland_env())
     proc = subprocess.Popen([binary], stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE, text=True, env=env,
+                            stdout=subprocess.PIPE, bufsize=0, env=env,
                             start_new_session=True)
     # Assuan takes one line per command: the basename is escaped so a name
     # cannot smuggle a line break or a percent into the exchange.
     name = escape_assuan(os.path.basename(database) or "database")
 
-    def send(line):
-        proc.stdin.write(line + "\n")
+    def read_reply():
+        # Binary, unbuffered readinto avoids TextIOWrapper's immutable decoded
+        # password and the immutable bytes returned by readline().
+        # Assuan lines are bounded (normally 1000 bytes). Reserve generously
+        # once rather than reallocating password-bearing storage as it grows.
+        reply, one = bytearray(65536), bytearray(1)
+        used = 0
+        try:
+            while proc.stdout.readinto(one):
+                if one[0] == 10:
+                    del reply[used:]
+                    return reply
+                if used == len(reply):
+                    raise LockedError("pinentry response is too long")
+                reply[used] = one[0]
+                used += 1
+            raise LockedError("pinentry closed unexpectedly")
+        except Exception:
+            for i in range(len(reply)):
+                reply[i] = 0
+            raise
+        finally:
+            one[0] = 0
+
+    def send(line, secret=False):
+        proc.stdin.write((line + "\n").encode("utf-8"))
         proc.stdin.flush()
         while True:
-            reply = proc.stdout.readline()
-            if not reply:
-                raise LockedError("pinentry closed unexpectedly")
-            if reply.startswith(("OK", "ERR", "D ")):
-                return reply.rstrip("\n")
+            reply = read_reply()
+            if secret and reply.startswith(b"D "):
+                return reply
+            done = reply.startswith((b"OK", b"ERR"))
+            failed = reply.startswith(b"ERR")
+            for i in range(len(reply)):
+                reply[i] = 0
+            if done:
+                if secret:
+                    raise LockedError("unlock cancelled")
+                return not failed
 
     try:
-        proc.stdout.readline()                      # greeting
+        greeting = read_reply()
+        for i in range(len(greeting)):
+            greeting[i] = 0
         # pinentry's layout is fixed -- a title, a description, a masked field
         # and two buttons -- so the wording is the only part of its look we
         # control. Make it read like the plugin rather than like gpg. It picks
@@ -729,14 +797,41 @@ def ask_password(database, preferred=None, cfg=None):
         # Do not sit on screen forever if the picker was summoned by accident
         # or the user walked away. The agent treats a timeout as a cancel.
         send("SETTIMEOUT 120")
-        reply = send("GETPIN")
-        if reply.startswith("ERR"):
-            raise LockedError("unlock cancelled")
-        if not reply.startswith("D "):
-            raise LockedError("unlock cancelled")
-        pin = unescape_assuan(reply[2:])
-        send("BYE")
-        return pin
+        pin = send("GETPIN", secret=True)
+        try:
+            # Decode Assuan percent escapes in place, including multibyte UTF-8.
+            # Never build a Python string or a second password-sized buffer.
+            src, dst = 2, 0
+            while src < len(pin):
+                if pin[src] == 37:
+                    if src + 2 >= len(pin):
+                        raise LockedError("invalid pinentry response")
+                    value = 0
+                    for pos in (src + 1, src + 2):
+                        ch = pin[pos]
+                        if 48 <= ch <= 57:
+                            digit = ch - 48
+                        elif 97 <= (ch | 32) <= 102:
+                            digit = (ch | 32) - 87
+                        else:
+                            raise LockedError("invalid pinentry response")
+                        value = value * 16 + digit
+                    pin[dst] = value
+                    src += 3
+                else:
+                    pin[dst] = pin[src]
+                    src += 1
+                dst += 1
+            for i in range(dst, len(pin)):
+                pin[i] = 0
+            del pin[dst:]
+            # No BYE round trip while holding the password: closing stdin below
+            # ends the Assuan session.
+            return pin
+        except Exception:
+            for i in range(len(pin)):
+                pin[i] = 0
+            raise
     finally:
         for stream in (proc.stdin, proc.stdout):
             try:
@@ -760,24 +855,6 @@ def reap(proc, timeout):
 
 def escape_assuan(value):
     return "".join(f"%{ord(ch):02X}" if ch in "%\r\n" else ch for ch in value)
-
-
-def unescape_assuan(value):
-    """Decode Assuan %XX escapes. Malformed input fails with a constant message:
-    the value is the master password, and an exception carrying two of its
-    characters would end up in the log."""
-    out, i = [], 0
-    while i < len(value):
-        if value[i] == "%":
-            try:
-                out.append(chr(int(value[i + 1:i + 3], 16)))
-            except ValueError:
-                raise LockedError("pinentry sent a malformed reply") from None
-            i += 3
-        else:
-            out.append(value[i])
-            i += 1
-    return "".join(out)
 
 
 # Every program this agent runs comes from here, by absolute path, and never
@@ -920,10 +997,39 @@ def focused_window():
         data = json.loads(out.stdout or "{}")
     except (OSError, ValueError, subprocess.SubprocessError):
         return {}
-    if not isinstance(data, dict) or not data.get("address"):
+    if out.returncode != 0 or not isinstance(data, dict) or not data.get("address"):
         return {}
     return {"address": data.get("address"), "class": data.get("class") or "",
             "title": data.get("title") or ""}
+
+
+def approve_delivery(entry, target, cfg, fields=()):
+    """A separate trusted pinentry, never a caller-provided approval flag."""
+    names = [cfg.get("pinentry"), "pinentry-qt", "pinentry-gnome3",
+             "pinentry-gtk"]
+    binary = next((path for name in names
+                   if name and name.startswith("pinentry-")
+                   for path in [system_binary(name)] if path), None)
+    if binary is None:
+        return False
+    description = (f"Deliver entry: {entry}\n"
+                   f"Fields: {', '.join(fields)}\n"
+                   f"Target: {target.get('class', '')} — {target.get('title', '')}\n"
+                   f"Window: {target['address']}")
+    commands = ["SETTITLE KeePass Picker — approve delivery",
+                "SETDESC " + escape_assuan(description),
+                "SETOK Deliver", "SETCANCEL Cancel", "SETTIMEOUT 30", "CONFIRM"]
+    try:
+        result = subprocess.run(
+            [binary], input="\n".join(commands) + "\n", text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            env=dict(os.environ), timeout=35, start_new_session=True)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    replies = [line for line in result.stdout.splitlines()
+               if line.startswith(("OK", "ERR"))]
+    return (result.returncode == 0 and len(replies) == len(commands) + 1
+            and all(line == "OK" or line.startswith("OK ") for line in replies))
 
 
 def notify(title, body):
@@ -944,14 +1050,15 @@ def press(key):
     if wtype is None:
         return False
     try:
-        subprocess.run([wtype, "-k", key], timeout=5,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return True
+        result = subprocess.run([wtype, "-k", key], timeout=5,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL)
+        return result.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
 
 
-def paste(secret, cfg, expect_window=""):
+def paste(secret, cfg, expect_window="", on_process=None):
     """Hand the secret to the insert helper on stdin -- never in argv.
 
     The helper gets the expected window too, and checks it again right before
@@ -966,17 +1073,28 @@ def paste(secret, cfg, expect_window=""):
     env = dict(os.environ,
                KEEPASS_PICKER_PASTE_KEY=str(cfg["paste_key"]),
                KEEPASS_PICKER_PRE_TYPE_DELAY=str(cfg["pre_type_delay"]),
-               KEEPASS_PICKER_EXPECT_WINDOW=str(expect_window or ""))
-    proc = subprocess.Popen([helper], stdin=subprocess.PIPE, env=env,
-                            start_new_session=True)
+               KEEPASS_PICKER_EXPECT_WINDOW=str(expect_window or ""),
+               KEEPASS_PICKER_CLIPBOARD_FALLBACK=(
+                   "1" if cfg.get("clipboard_fallback") is True else "0"))
+    if not expect_window:
+        return False
     try:
-        # Bounded: a helper that hangs would hold the secret in the clipboard
-        # and wedge the agent. Its whole process group goes with it.
+        proc = subprocess.Popen([helper], stdin=subprocess.PIPE, env=env,
+                                start_new_session=True)
+    except OSError:
+        return False
+    try:
+        if on_process:
+            on_process(proc)
+        # Bounded and cancellable by the agent's lock watchdog.
         proc.communicate(secret.encode(), timeout=MAX_DELAY * 2 + 10)
-    except subprocess.TimeoutExpired:
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
         reap(proc, 0)
         return False
-    return proc.returncode == 0
+    finally:
+        if on_process:
+            on_process(None)
 
 
 class Agent:
@@ -984,6 +1102,11 @@ class Agent:
         self.cfg = load_config()
         self.vault = Vault(self.cfg["database"])
         self.last_activity = time.monotonic()
+        self.unlocked_since = None
+        self.lock_monitor = LockMonitor()
+        self.monitor_generation = self.lock_monitor.generation
+        self.lock_generation = 0
+        self.expiring = False
         self.socket_id = None
         self.lock_fd = None
         self.config_stamp = None
@@ -997,22 +1120,43 @@ class Agent:
             pass
 
     def idle_remaining(self):
-        timeout = float(self.cfg["idle_timeout"])
-        if timeout <= 0:
-            return None
-        return max(0.0, timeout - (time.monotonic() - self.last_activity))
+        now = time.monotonic()
+        remaining = float(self.cfg["idle_timeout"]) - (now - self.last_activity)
+        if self.unlocked_since is not None:
+            remaining = min(remaining, float(self.cfg["absolute_timeout"])
+                            - (now - self.unlocked_since))
+        return max(0.0, remaining)
 
     def expire_if_idle(self):
-        remaining = self.idle_remaining()
-        if remaining is not None and remaining <= 0 and self.vault.unlocked:
-            log("idle timeout reached")
-            self.vault.lock()
-            self.entry_index = None
-            self.meta_cache = {}
-            self.publish()
+        # SIGALRM also calls this while a request is blocked in the CLI or an
+        # insert helper. Do not recursively enter teardown/status publication.
+        if self.expiring:
+            return
+        self.expiring = True
+        try:
+            screen_locked = self.lock_monitor.poll()
+            screen_changed = self.lock_monitor.generation != self.monitor_generation
+            self.monitor_generation = self.lock_monitor.generation
+            # Retain lock events even if unlock was queued in the same read.
+            if screen_locked or screen_changed:
+                self.lock_generation += 1
+            expired = self.idle_remaining() <= 0
+            if (screen_locked or screen_changed or expired) and self.vault.proc is not None:
+                log("screen locked or unavailable" if screen_locked or screen_changed
+                    else "vault timeout reached")
+                self.lock_generation += 1
+                self.cancel_delivery()
+                self.vault.lock()
+                self.unlocked_since = None
+                self.entry_index = None
+                self.meta_cache = {}
+                self.publish()
+        finally:
+            self.expiring = False
 
     def handle(self, request):
         self.refresh_config()
+        self.expire_if_idle()
         cmd = request.get("cmd")
 
         if cmd == "status":
@@ -1028,9 +1172,10 @@ class Agent:
             }
 
         if cmd == "lock":
+            self.cancel_delivery()
             self.vault.lock()
+            self.unlocked_since = None
             self.entry_index = None
-            self.meta_cache = {}
             self.meta_cache = {}
             self.publish()
             return {"ok": True, "state": self.state()}
@@ -1043,14 +1188,29 @@ class Agent:
         if cmd == "unlock":
             if self.vault.unlocked:
                 return {"ok": True, "state": "unlocked"}
+            if self.lock_monitor.poll():
+                raise LockedError("screen is locked or lock monitoring is unavailable")
+            generation = self.lock_generation
             password = ask_password(self.vault.database,
                                     self.cfg.get("pinentry"), self.cfg)
             try:
+                self.expire_if_idle()
+                if generation != self.lock_generation or self.lock_monitor.poll():
+                    raise LockedError("screen locked while unlocking")
+                self.last_activity = self.unlocked_since = time.monotonic()
                 self.vault.unlock(password)
             finally:
+                if isinstance(password, bytearray):
+                    for i in range(len(password)):
+                        password[i] = 0
                 del password
+            self.expire_if_idle()
+            if generation != self.lock_generation:
+                self.vault.lock()
+                raise LockedError("screen locked while unlocking")
+            self.require_unlocked()
             self.build_index()
-            self.touch()
+            self.require_unlocked()
             self.publish()
             return {"ok": True, "state": "unlocked"}
 
@@ -1059,7 +1219,7 @@ class Agent:
             term = str(request.get("term", ""))
             window = request.get("window") or None
             rows, total = self.ranked(term, window)
-            self.touch()
+            self.require_unlocked()
             return {"ok": True, "entries": rows, "total": total,
                     "shown": len(rows)}
 
@@ -1081,8 +1241,9 @@ class Agent:
             entry = str(request.get("entry", ""))
             if not entry:
                 return {"ok": False, "error": "no entry given"}
-            steps = parse_sequence(request.get("sequence")
-                                   or self.cfg["fill_sequence"])
+            if "sequence" in request:
+                return {"ok": False, "error": "fill sequence must come from configuration"}
+            steps = parse_sequence(self.cfg["fill_sequence"])
             for kind, value in steps:
                 if kind == "field" and not self.field_allowed(value):
                     return {"ok": False,
@@ -1120,28 +1281,35 @@ class Agent:
                                     window=window, now=time.time(), limit=limit)
             return self.decorate(rows, ""), total
 
-        # The index answers title and path matching with no round-trip.
-        # keepassxc-cli's own search covers username, URL and NOTES, so it is
-        # always consulted rather than only when the local pass came up thin --
-        # gating it on that hid notes matches exactly when the vault was busy.
-        # Measured at 1200 entries: about 5ms, which is not worth gating.
         local = [p for p in index
                  if rank.match_tier(p, term)[0] > rank.MATCHED_ELSEWHERE]
-        try:
-            candidates = rank.merge(local, self.vault.search(term))
-        except LockedError:
-            candidates = local
+        if self.cfg.get("search_notes", False):
+            try:
+                candidates = rank.merge(local, self.vault.search(term))
+            except LockedError:
+                candidates = local
+        else:
+            # Unrestricted native search also accepts notes:/password: syntax.
+            # Never consult it in privacy mode, even to filter the results:
+            # candidate counts and truncation would still be a notes oracle.
+            # Search only indexed paths and the two permitted display fields,
+            # before ranking or capping, so totals obey the same boundary.
+            candidates = list(local)
+            local_set = set(local)
+            needle = term.casefold()
+            for path in index:
+                if path in local_set:
+                    continue
+                info = self.meta_cache.get(path)
+                if info is None:
+                    info = self.vault.meta(path)
+                    self.meta_cache[path] = info
+                if any(needle in info[key].casefold() for key in ("username", "url")):
+                    candidates.append(path)
 
         rows, total = rank.rank(candidates, term, frecency=self.usage,
                                 window=window, now=time.time(), limit=limit)
         rows = self.decorate(rows, term)
-        if not self.cfg.get("search_notes", True):
-            # A row that matched nothing visible matched its notes. Dropping it
-            # closes the only channel by which a caller could confirm that a
-            # guessed string appears in a note.
-            dropped = [r for r in rows if r["why"] == rank.BY_OTHER]
-            rows = [r for r in rows if r["why"] != rank.BY_OTHER]
-            total -= len(dropped)
         return rows, total
 
     def field_allowed(self, name):
@@ -1149,6 +1317,12 @@ class Agent:
         return any(str(name).lower() == str(a).lower() for a in allowed)
 
     # -- delivery --------------------------------------------------------
+
+    def cancel_delivery(self):
+        proc = getattr(self, "delivery_proc", None)
+        if proc is not None:
+            self.delivery_proc = None
+            reap(proc, 0)
 
     def deliver(self, entry, steps, request):
         """Run a sequence into the focused window, guarding the target.
@@ -1158,48 +1332,82 @@ class Agent:
         is the right trade -- a stray username is recoverable, a stray password
         is not.
         """
+        def failed(message):
+            notify("KeePass Picker", message)
+            return {"ok": False, "error": message}
+
+        def track_process(proc):
+            self.delivery_proc = proc
+            if proc is not None and not self.vault.unlocked:
+                self.cancel_delivery()
+
         expected = str(request.get("expect_window") or "")
+        if not expected:
+            return failed("delivery requires a target window")
+        target = focused_window()
 
         def target_changed():
-            if not expected:
-                return False
             return focused_window().get("address") != expected
 
+        if target.get("address") != expected:
+            return failed("focus moved before pasting")
+
+        if not approve_delivery(entry, target, self.cfg,
+                                [value if kind == "field" else f"[{value}]" for kind, value in steps]):
+            return failed("delivery approval cancelled")
+        self.expire_if_idle()
+        if not self.vault.unlocked:
+            return failed("vault locked")
         if target_changed():
-            notify("KeePass Picker", "Focus moved — nothing was pasted.")
-            return {"ok": False, "error": "focus moved before pasting"}
+            return failed("focus moved after approval")
 
         delivered_any = False
         for kind, value in steps:
+            self.expire_if_idle()
+            if not self.vault.unlocked:
+                return failed("vault locked")
+            if target_changed():
+                return failed("focus moved during the sequence")
             if kind == "key":
                 if not press(value):
-                    return {"ok": False, "error": f"could not press {value}"}
+                    return failed(f"could not press {value}")
                 time.sleep(float(self.cfg.get("fill_step_delay", 0.12)))
                 continue
 
-            secret = self.vault.field(entry, value)
-            self.touch()
+            try:
+                secret = self.vault.field(entry, value)
+            except MissingEntry:
+                return failed("no such entry; delivery stopped")
+            except LockedError:
+                return failed("could not read field; delivery stopped")
+            self.expire_if_idle()
+            if not self.vault.unlocked:
+                del secret
+                return failed("vault locked")
             if not secret:
                 if not delivered_any:
-                    return {"ok": False,
-                            "error": f"{value} is empty for that entry"}
+                    return failed(f"{value} is empty for that entry")
                 del secret
                 continue
 
             if target_changed():
                 del secret
-                notify("KeePass Picker",
-                       "Focus moved mid-fill — the rest was not typed.")
-                return {"ok": False, "error": "focus moved during the sequence"}
+                return failed("focus moved during the sequence")
 
-            ok = paste(secret, self.cfg, expected)
-            del secret
+            try:
+                ok = paste(secret, self.cfg, expected, on_process=track_process)
+            finally:
+                del secret
+            self.expire_if_idle()
+            if not self.vault.unlocked:
+                return failed("vault locked")
             if not ok:
-                return {"ok": False, "error": "could not paste"}
+                return failed("could not deliver field")
             delivered_any = True
             time.sleep(float(self.cfg.get("fill_step_delay", 0.12)))
 
         if delivered_any:
+            self.touch()
             self.record_use(entry)
         return {"ok": True}
 
@@ -1239,7 +1447,7 @@ class Agent:
         return rows
 
     def load_usage(self):
-        if not self.cfg.get("frecency", True):
+        if not self.cfg.get("frecency", False):
             return {}
         try:
             with open(usage_path()) as fh:
@@ -1250,7 +1458,7 @@ class Agent:
 
     def record_use(self, entry):
         """Remember one use, so the next empty query starts with it."""
-        if not self.cfg.get("frecency", True):
+        if not self.cfg.get("frecency", False):
             return
         now = time.time()
         self.usage = rank.prune(rank.touch(self.usage, entry, now), now)
@@ -1308,10 +1516,14 @@ class Agent:
             return
         self.config_stamp = stamp
         self.cfg = load_config()
+        self.usage = self.load_usage()
         if self.cfg["database"] != self.vault.database:
+            self.cancel_delivery()
             self.vault.lock()
+            self.unlocked_since = None
             self.vault = Vault(self.cfg["database"])
             self.entry_index = None
+            self.meta_cache = {}
             log("configuration changed; database reloaded")
         self.publish()
 
@@ -1330,6 +1542,7 @@ class Agent:
         return "unlocked" if self.vault.unlocked else "locked"
 
     def require_unlocked(self):
+        self.expire_if_idle()
         if not self.vault.unlocked:
             raise LockedError("vault is locked")
 
@@ -1382,6 +1595,9 @@ class Agent:
         log(f"listening on {path}")
 
         self.publish()
+        previous_alarm = signal.getsignal(signal.SIGALRM)
+        signal.signal(signal.SIGALRM, lambda *_: self.expire_if_idle())
+        signal.setitimer(signal.ITIMER_REAL, 0.1, 0.1)
         try:
             while True:
                 self.expire_if_idle()
@@ -1392,7 +1608,7 @@ class Agent:
                     # an unlocked vault that nothing can reach or re-lock.
                     log("socket is gone; exiting")
                     return
-                ready, _, _ = select.select([server], [], [], 5.0)
+                ready, _, _ = select.select([server], [], [], 0.1)
                 if not ready:
                     continue
                 conn, _ = server.accept()
@@ -1401,6 +1617,11 @@ class Agent:
                 finally:
                     conn.close()
         finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous_alarm)
+            self.lock_monitor.close()
+            server.close()
+            self.cancel_delivery()
             self.vault.lock()
             self.entry_index = None
             self.published = None
@@ -1414,10 +1635,8 @@ class Agent:
         if not same_user(conn):
             log("rejected a connection from another uid")
             return
-        # The server is single-threaded: while a request is being read, no
-        # idle timer runs and no status is published. So a request is small
-        # and quick, or it is refused -- a client that dribbles bytes cannot
-        # hold the agent (and the unlocked vault) hostage.
+        # The signal watchdog enforces lock deadlines even during request
+        # reads; the request deadline also bounds this single-client slot.
         conn.settimeout(5)
         deadline = time.monotonic() + 5
         try:

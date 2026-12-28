@@ -10,6 +10,8 @@ import subprocess
 import sys
 import time
 import unittest
+import io
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from helpers import (BIN, PROBE_ENTRIES, PROBE_PASSWORD, cleanup,  # noqa: E402
@@ -78,6 +80,20 @@ class Unlocking(VaultTestCase):
         self.vault.unlock(PROBE_PASSWORD)
         self.assertTrue(self.vault.unlocked)
         self.vault.lock()
+        self.assertFalse(self.vault.unlocked)
+
+    def test_mutable_password_unlocks_and_is_wiped(self):
+        password = bytearray(PROBE_PASSWORD, "utf-8")
+        self.vault.unlock(password)
+        self.assertTrue(self.vault.unlocked)
+        self.assertEqual(password, bytearray(len(password)))
+        self.assertEqual(self.vault.field("/Plain", "Password"), PROBE_ENTRIES["Plain"])
+
+    def test_wrong_mutable_password_is_wiped(self):
+        password = bytearray(b"wrong-synthetic-password")
+        with self.assertRaises(ka.LockedError):
+            self.vault.unlock(password)
+        self.assertEqual(password, bytearray(len(password)))
         self.assertFalse(self.vault.unlocked)
 
     def test_wrong_password_raises_and_leaves_it_locked(self):
@@ -233,6 +249,124 @@ class SessionPersistence(VaultTestCase):
         self.vault.lock()
         self.vault.lock()
         self.assertFalse(self.vault.unlocked)
+
+
+class MutableMasterPassword(unittest.TestCase):
+    def setUp(self):
+        self.vault = ka.Vault("unused")
+        self.vault.master = 123
+
+    def test_partial_writes_send_complete_utf8_password_and_wipe(self):
+        secret = bytearray("päss%word", "utf-8")
+        expected = bytes(secret) + b"\n"
+        written = bytearray()
+
+        def write(fd, data):
+            count = min(2, len(data))
+            written.extend(data[:count])
+            return count
+
+        with patch.object(ka.os, "write", side_effect=write):
+            self.vault._write_password(secret)
+        self.assertEqual(written, expected)
+        self.assertEqual(secret, bytearray(len(secret)))
+
+    def test_write_failure_wipes_password(self):
+        secret = bytearray(b"synthetic-secret")
+        with patch.object(ka.os, "write", side_effect=OSError("closed")):
+            with self.assertRaises(OSError):
+                self.vault._write_password(secret)
+        self.assertEqual(secret, bytearray(len(secret)))
+
+    def test_line_injection_is_rejected_without_writing_and_wiped(self):
+        for value in (b"first\nsecond", b"first\rsecond", b"first\0second"):
+            with self.subTest(value=value):
+                secret = bytearray(value)
+                with patch.object(ka.os, "write") as write:
+                    with self.assertRaises(ka.LockedError):
+                        self.vault._write_password(secret)
+                write.assert_not_called()
+                self.assertEqual(secret, bytearray(len(secret)))
+
+
+class PinentryPasswordBuffers(unittest.TestCase):
+    def prompt(self, answer):
+        proc = Mock()
+        proc.stdin = io.BytesIO()
+        # Greeting and seven non-secret setup commands precede GETPIN.
+        proc.stdout = io.BytesIO(b"OK hello\n" + b"OK\n" * 7 + answer)
+        with patch.object(ka, "system_binary", return_value="/usr/bin/pinentry-gtk"), \
+                patch.object(ka.subprocess, "Popen", return_value=proc), \
+                patch.object(ka, "reap"):
+            return ka.ask_password("/synthetic/probe.kdbx")
+
+    def test_percent_escapes_and_utf8_return_mutable_bytes(self):
+        secret = self.prompt(b"D p%C3%A4ss%25%20word\nOK\n")
+        self.assertIsInstance(secret, bytearray)
+        self.assertEqual(secret, bytearray("päss% word", "utf-8"))
+        for i in range(len(secret)):
+            secret[i] = 0
+
+    def test_empty_password_is_preserved(self):
+        self.assertEqual(self.prompt(b"D \nOK\n"), bytearray())
+
+    def test_cancel_is_not_mistaken_for_an_empty_password(self):
+        with self.assertRaisesRegex(ka.LockedError, "cancelled"):
+            self.prompt(b"ERR 83886179 Operation cancelled\n")
+
+    def test_malformed_percent_escape_is_refused(self):
+        for response in (b"D bad%\n", b"D bad%:0\n", b"D bad%GG\n"):
+            with self.subTest(response=response):
+                with self.assertRaisesRegex(ka.LockedError, "invalid pinentry"):
+                    self.prompt(response)
+
+
+class NotesOffSearchBoundary(unittest.TestCase):
+    def setUp(self):
+        self.agent = ka.Agent.__new__(ka.Agent)
+        self.agent.cfg = {"search_notes": False, "max_results": 1}
+        self.agent.entry_index = ["/Title match", "/Account", "/Website", "/Hidden"]
+        self.agent.usage = {}
+        self.agent.meta_cache = {}
+        self.agent.vault = Mock()
+        values = {
+            "/Title match": {"username": "", "url": ""},
+            "/Account": {"username": "MATCH-user", "url": ""},
+            "/Website": {"username": "", "url": "https://match.example"},
+            "/Hidden": {"username": "other", "url": "https://other.example"},
+        }
+        self.agent.vault.meta.side_effect = values.__getitem__
+        self.agent.vault.search.return_value = ["/Hidden"]
+
+    def test_title_user_and_url_match_before_limit_and_total(self):
+        rows, total = self.agent.ranked("match", None)
+        self.assertEqual(total, 3)
+        self.assertEqual(len(rows), 1)
+        self.agent.vault.search.assert_not_called()
+
+    def test_notes_match_cannot_affect_rows_or_total(self):
+        rows, total = self.agent.ranked("private-note-token", None)
+        self.assertEqual((rows, total), ([], 0))
+        self.agent.vault.search.assert_not_called()
+
+    def test_native_field_syntax_is_literal_in_privacy_mode(self):
+        for term in ("notes:private", "password:private", "-title:other"):
+            with self.subTest(term=term):
+                self.assertEqual(self.agent.ranked(term, None), ([], 0))
+        self.agent.vault.search.assert_not_called()
+
+    def test_metadata_is_cached_across_queries(self):
+        self.agent.ranked("absent", None)
+        first_calls = self.agent.vault.meta.call_count
+        self.agent.ranked("also-absent", None)
+        self.assertEqual(self.agent.vault.meta.call_count, first_calls)
+
+    def test_explicit_notes_opt_in_retains_native_search(self):
+        self.agent.cfg["search_notes"] = True
+        rows, total = self.agent.ranked("private-note-token", None)
+        self.assertEqual(total, 1)
+        self.assertEqual(rows[0]["path"], "/Hidden")
+        self.agent.vault.search.assert_called_once_with("private-note-token")
 
 
 if __name__ == "__main__":

@@ -7,33 +7,30 @@ questions.
 
 ![The picker: a ranked list of entries on the left, and a pane confirming the title, the app that will receive the keystrokes, username, URL and last use on the right](preview.png)
 
-## Why you will want it
+## Before you fill
 
-- **One keystroke, in any window.** `SUPER+SHIFT+K` opens the picker over
-  whatever you are doing; `Enter` types the password into it and the picker is
-  gone. `Shift+Enter` for the username, `Ctrl+Enter` for both.
-- **Unlock once, not per lookup.** The vault stays open in `keepassxc-cli`'s
-  own protected memory and re-locks itself after fifteen idle minutes. The bar
-  glyph tells you which state it is in.
-- **Ranked, and honest about why.** What you typed always wins; what you use
-  breaks ties. The matched characters are highlighted, and a row says when it
-  matched on the URL or the username rather than the title.
-- **You see where the password is going before you press Enter.** The pane
-  names the app that has focus, so a password never lands in the wrong field —
-  and if focus moves while the picker is up, nothing is typed at all.
-- **Nothing leaves the machine.** No network port, no daemon you did not ask
-  for, no browser extension. Three small files, none containing a secret.
+Press `Super+Shift+K` after binding the shortcut below. Choose an entry and
+check **both the entry and destination** in the separate pinentry dialog.
+Cancel unexpected requests. The picker refuses delivery without a focused
+window and stops if the target changes during confirmation.
+
+Direct input requires an active standard English (US) layout and printable
+ASCII. Switch to that layout before filling. For other layouts or Unicode
+credentials, opt into `clipboard_fallback` only if you accept temporary
+clipboard exposure. A failed direct delivery is never retried as a paste.
 
 ## Requirements
 
-Omarchy Quattro with third-party shell plugins enabled, and:
+Omarchy Quattro with third-party shell plugins enabled and a Hyprland
+compositor advertising `hyprland_lock_notifier_v1`. If the agent cannot
+monitor lock events, it refuses to unlock.
 
 | Package | For |
 |---|---|
 | `keepassxc` | `keepassxc-cli`, which holds the vault and answers every query |
 | `pinentry` | `pinentry-qt`, the master-password prompt |
-| `wl-clipboard` | `wl-copy --sensitive`, the paste path |
-| `wtype` | pressing the paste key in the target window |
+| `wl-clipboard` *(optional)* | `wl-copy --sensitive` for fallback |
+| `wtype` | direct input and fallback paste keystrokes |
 | `python` | the agent |
 | `qt6ct` *(optional)* | paints the prompt in your Omarchy theme; without it the prompt is plain |
 
@@ -47,7 +44,7 @@ you already chose to have.
 ## Install
 
 ```bash
-omarchy plugin add https://github.com/mkelk/keepass-picker.git --enable
+omarchy plugin add https://github.com/MaherSaif/keepass-picker.git --enable
 ~/.config/omarchy/plugins/mkelk.keepass-picker/bin/keepass-picker-ctl configure
 ```
 
@@ -89,11 +86,10 @@ omarchy plugin update mkelk.keepass-picker --yes && omarchy restart shell
 omarchy plugin remove mkelk.keepass-picker
 ```
 
-The agent exits on its own once its socket is gone. Removal leaves three
-things behind, none of them a secret — delete them if you want a clean slate:
+The agent exits once its socket is gone. Removal can leave sensitive metadata:
 
 - `~/.config/keepass-picker/config.json` — the database path and your settings
-- `~/.local/state/keepass-picker/usage.json` — which entries you used, and when
+- `~/.local/state/keepass-picker/usage.json` — entry usage if enabled now or previously
 - `~/.local/state/omarchy/keepass-picker.status.json` — the lock state the bar read
 
 Your `.kdbx` is never modified, so there is nothing to undo there.
@@ -101,12 +97,12 @@ Your `.kdbx` is never modified, so there is nothing to undo there.
 ## Using it
 
 Open the picker. If the vault is locked, the master-password prompt appears
-straight away; cancel it and the picker tells you so. Once unlocked, an empty
-query shows the entries you use most, and every keystroke narrows the list.
+straight away. Once unlocked, type to narrow the list. The first search
+may take longer while the agent reads usernames and URLs.
 
 | Key | |
 |---|---|
-| type | Search titles, usernames, URLs and notes |
+| type | Search entry paths, usernames and URLs |
 | `Enter` | Type the **password** into the window you came from |
 | `Shift+Enter` | Type the **username** |
 | `Ctrl+Enter` | Type **both** — username, Tab, password |
@@ -130,118 +126,24 @@ to open the picker.
 
 ## Security
 
-The design has one rule everything else follows from: **the vault is decrypted
-in exactly one place — inside `keepassxc-cli` — and a credential leaves it only
-to be pasted, never to be shown, stored or answered over a socket.** The
-processes between the two are named below, with what each one holds and for
-how long.
-
-**What holds the vault.** A small agent supervises an interactive
-`keepassxc-cli open` session. The database is decrypted only inside that
-process, which KeePassXC marks non-dumpable — `ptrace` and `/proc/<pid>/mem`
-are refused even to your own user, and it cannot write a core dump. That is
-the same boundary KeePassXC itself relies on, and it was verified on a live
-session rather than assumed. The agent re-locks after `idle_timeout` seconds
-(default 900) or on `Ctrl+L`, and exits the moment its socket is gone rather
-than linger holding an unlocked vault nothing can reach. If `keepassxc-cli`
-ever stops answering or exits mid-command, the agent locks rather than trust
-the session again, and the reply carries a fixed message — never the output
-that was read.
-
-**What the master password touches.** `pinentry`, which keeps it in libgcrypt
-secure memory — `mlock`'d, never swapped, wiped on free — and exits; then the
-agent, for the instant it takes to read the Assuan reply and write it to
-`keepassxc-cli`'s pty. The agent is non-dumpable for the same reason
-`keepassxc-cli` is (no core dump, and `/proc/<pid>/mem`, `environ` and `maps`
-refused to every other process of your user), but it is a Python process and
-does not zero memory; that instant is the honest limit. The password is not
-typed into the picker on purpose: `omarchy-shell` is a long-lived, unsandboxed
-process that hosts every plugin in one QML engine, and QML strings are never
-zeroed. The password is never written to disk, never placed in a command line
-or an environment variable, and never kept in a store that hands it back.
-
-**What the agent will and will not do.** It answers `search` with entry paths,
-usernames and URLs. When asked to `insert`, it fetches the field and pastes it
-itself — **no secret ever crosses the socket, and no secret ever enters QML.**
-It will fetch and type `UserName` and `Password` and nothing else; a request
-for `Notes` or any other field is refused (`allowed_fields`). Notes routinely
-hold PINs, PUKs, API keys and recovery codes, so they are never fetched,
-displayed, stored or typed.
-
-**The paste path.** The agent fetches the field and hands it on stdin to a
-small bash helper, which gives it to `wl-copy --sensitive --foreground` and
-presses the paste key; then the clipboard owner is killed and the value is
-gone. The helper holds the value in a shell variable for well under a second
-and never in an argument; if it is killed at any point, a trap takes the
-clipboard owner down with it. Omarchy's clipboard history is never touched —
-verified byte-identical before and after. The window you confirmed is checked
-three times: before the field is fetched, after it, and by the helper again
-immediately before the key is pressed, since the short wait for the virtual
-keyboard is exactly when a focus change would otherwise slip by. Any mismatch
-aborts and tells you; mid-fill, a stray username is recoverable and a stray
-password is not, so it stops there. A value spanning several lines is refused
-rather than typed: a line break submits most forms, and the pane could only
-have shown you its first line.
-
-**What it runs, from where, and with what.** Only programs in `/usr/bin`, each
-by its absolute path, after checking that root owns the file and every
-directory above it and that nobody else can write to them — never whatever
-`$PATH` finds first. `pinentry` is handed the master password and
-`keepassxc-cli` the vault, so a fake of either in `~/.local/bin` or a version
-manager's shims would otherwise receive them. The same holds for `wl-copy`,
-`wtype`, `hyprctl`, `xdg-open` and the agent's own interpreter
-(`#!/usr/bin/python3 -I`, so `PYTHONPATH` and user site-packages are ignored
-too); both scripts set `PATH=/usr/bin` before running anything, and the paste
-helper is always the one installed beside the agent. The bare `pinentry`
-wrapper is never used: it sources `~/.config/pinentry/preexec`, which any
-process running as you can write. A missing or tampered program is reported as
-missing, not worked around.
-
-An absolute path stops `$PATH` substitution but not the environment: the
-loader honours `LD_PRELOAD`, Qt loads plugins from `QT_PLUGIN_PATH`, bash
-sources `BASH_ENV` before a script's first line. So the picker starts its
-client with a cleared environment and an allowlist, and the agent rebuilds its
-own environment from the same allowlist before it does anything else — the
-variables a prompt, a clipboard and a keystroke need, and nothing else — so
-every process that is handed a secret inherits exactly that. Config values
-that bound how long a secret waits in the clipboard are clamped, not trusted.
-
-**What it stores.** Two files, both `0600`, neither containing a secret: a
-status file with the lock state, the database's basename and a coarse
-countdown; and `usage.json`, a record of which entries you used and when.
-That second file is a plaintext list of which credentials you use — set
-`"frecency": false` to not keep it. Both are written to a fresh random
-temporary name, created exclusively and never through a symlink, then renamed
-into place. The agent's socket is `0600` in a `0700` directory under
-`$XDG_RUNTIME_DIR`, every connection's uid is checked, and a request is at
-most 64 KiB and must arrive within five seconds — a client cannot hold the
-agent, and with it the unlocked vault, by dribbling bytes at it.
-
-**What it does not protect against — read this part.**
-
-- **Another process running as you can already do what the picker can.** It
-  can ask the agent to type any password into a window it controls, and it
-  could keylog the paste regardless. The plugin does not widen that door, but
-  it does not close it either: same-user isolation is a limit of the desktop,
-  not of this plugin. It can also read the clipboard during the fraction of a
-  second the value is there, keep the vault open by sending requests, or pop
-  the unlock prompt when it likes.
-- **The focus check is a check, not a lock.** It asks Hyprland which window
-  has focus and refuses on a mismatch, three times along the way. A window that
-  steals focus in the few milliseconds after the last check and before the
-  compositor delivers the paste key still receives the value.
-- **The search covers notes, and you can infer from that.** `keepassxc-cli
-  search` matches title, username, URL *and notes*, and cannot be told
-  otherwise. A hit that matched only in the notes is labelled so — never
-  shown. For you that is useful. For a hostile same-user process it is a
-  yes/no oracle over note contents. Set `"search_notes": false` to drop
-  notes-only hits before anything crosses the socket.
-- **Edits made elsewhere are not seen until the next unlock.** The agent
-  serves what it read when the vault opened. Change a password in KeePassXC
-  while the picker is unlocked and the picker will type the old one until it
-  re-locks. Press `Ctrl+L` after editing.
-- **The vault's own security is KeePassXC's.** This plugin adds no encryption
-  and removes none; it never writes the `.kdbx`.
+- The agent locks after five idle minutes, after 30 minutes even with
+  activity, and when the screen locks. Searches do not reset the idle timer.
+  Lock with `Ctrl+L` after editing in KeePassXC to refresh cached data.
+- A private Unix socket limits access to your account, **not to this plugin**.
+  Another process running as you can search metadata and initiate approval
+  requests. Pinentry is a separate confirmation, not isolation from malware
+  that can simulate input, change your files or impersonate a window.
+- The agent uses a mutable master-password buffer and wipes it after
+  handing it to KeePassXC. Python, the OS and native tools may retain copies.
+  No guarantee of complete memory erasure is possible.
+- Focus checks reduce mistakes but cannot make typing atomic. Verify the
+  focused field yourself. A focus change during input may expose part or all
+  of a field. Successful keystrokes do not prove that an application accepted
+  them. With fallback enabled, clipboard readers can see the value while
+  offered, even if they are asked not to store it.
+- Search excludes notes by default. Enabling native search can expose
+  sensitive matches to other local clients. Usage recording is opt-in;
+  disabling it does not erase a pre-existing `usage.json`.
 
 ## Configuration
 
@@ -251,10 +153,12 @@ never a password.
 | Key | Default | |
 |---|---|---|
 | `database` | `""` | Absolute path to the `.kdbx` |
-| `idle_timeout` | `900` | Seconds of inactivity before the vault re-locks; `0` disables |
-| `search_notes` | `true` | `false` drops hits that matched only in the notes |
+| `idle_timeout` | `300` | Seconds without delivery before lock |
+| `absolute_timeout` | `1800` | Maximum seconds per unlock. Both timers require 1–604800 seconds; invalid values restore defaults |
+| `clipboard_fallback` | `false` | Allow sensitive paste only for unsupported layouts or characters |
+| `search_notes` | `false` | Opt into KeePassXC native search, including notes |
 | `allowed_fields` | `["UserName", "Password"]` | The only fields the agent will fetch and type |
-| `frecency` | `true` | Remember what you use, to order what you see |
+| `frecency` | `false` | Store entry paths, counts and usage times locally for ranking |
 | `max_results` | `60` | Applied after ranking, never before |
 | `paste_key` | `"shift+Insert"` | What is pressed to paste; terminals usually want `ctrl+shift+v` |
 | `fill_sequence` | `"{USERNAME}{TAB}{PASSWORD}"` | What `Ctrl+Enter` types. `{USERNAME}` `{PASSWORD}` `{TAB}` `{ENTER}` |
@@ -273,7 +177,7 @@ own Qt or GTK configuration is written. It follows a theme switch with no work.
 ## Development
 
 ```bash
-./tests/run-all.sh          # the gate: 8 steps, ~3 min
+./tests/run-all.sh
 omarchy plugin validate .
 ```
 

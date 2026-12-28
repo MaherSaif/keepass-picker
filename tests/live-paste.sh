@@ -15,7 +15,8 @@
 set -uo pipefail
 
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-SECRET="live-paste-probe-$$-not-a-real-secret"
+# Non-ASCII forces the explicitly enabled fallback, even with a US layout.
+SECRET="live-paste-probe-ß-$$-not-a-real-secret"
 HISTORY="$HOME/.local/state/omarchy/clipboard-history.json"
 
 command -v wl-copy >/dev/null || { echo "wl-copy is not installed"; exit 1; }
@@ -32,7 +33,9 @@ sleep 3
 before_size=$(stat -c %s "$HISTORY" 2>/dev/null || echo missing)
 before_hash=$(sha256sum "$HISTORY" 2>/dev/null | cut -d' ' -f1 || echo missing)
 
-printf '%s' "$SECRET" | "$REPO/bin/keepass-picker-insert"
+target=$(hyprctl activewindow -j | jq -er '.address // empty') || exit 1
+printf '%s' "$SECRET" | KEEPASS_PICKER_EXPECT_WINDOW="$target" \
+  KEEPASS_PICKER_CLIPBOARD_FALLBACK=1 "$REPO/bin/keepass-picker-insert"
 rc=$?
 
 sleep 1

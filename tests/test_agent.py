@@ -33,12 +33,13 @@ SECRET = PROBE_ENTRIES["Plain"]
 
 class AgentTestCase(unittest.TestCase):
     idle_timeout = 900
+    config = {}
 
     @classmethod
     def setUpClass(cls):
         cls.root = sandbox()
         make_vault(cls.root)
-        write_config(cls.root, idle_timeout=cls.idle_timeout)
+        write_config(cls.root, idle_timeout=cls.idle_timeout, **cls.config)
         plugin_tree(cls.root, fake_pinentry(cls.root))
         cls.helper, cls.record, cls.argv_log = recording_insert(cls.root)
         cls.env = sandbox_env(cls.root)
@@ -49,6 +50,11 @@ class AgentTestCase(unittest.TestCase):
         cleanup(cls.root)
 
     def ctl(self, *args):
+        # Simulate the overlay passing the focused sandbox window to the CLI.
+        if args[0] == "insert" and len(args) < 4:
+            args += ("Password", "0xabc") if len(args) == 2 else ("0xabc",)
+        elif args[0] == "fill" and len(args) == 2:
+            args += ("0xabc",)
         return ctl(self.root, *args, env=self.env)
 
     def unlocked(self):
@@ -236,12 +242,12 @@ class Relocking(AgentTestCase):
         time.sleep(self.idle_timeout + 7)
         self.assertEqual(self.ctl("status")["state"], "locked")
 
-    def test_activity_postpones_the_relock(self):
+    def test_background_search_cannot_postpone_relock(self):
         self.unlocked()
         for _ in range(4):
             time.sleep(1)
-            self.assertEqual(paths(self.ctl("search", "Plain")), ["/Plain"])
-        self.assertEqual(self.ctl("status")["state"], "unlocked")
+            self.ctl("search", "Plain")
+        self.assertEqual(self.ctl("status")["state"], "locked")
 
 
 class DoesNotOutliveItsSocket(AgentTestCase):
@@ -524,10 +530,14 @@ class TheFocusGuard(AgentTestCase):
         with open(self.record) as fh:
             self.assertEqual(fh.read(), "")
 
-    def test_no_expected_window_means_no_guard(self):
-        # Called from a script rather than the overlay: still works.
+    def test_no_expected_window_blocks_delivery(self):
         self.unlocked()
-        self.assertTrue(self.ctl("insert", "/Plain")["ok"])
+        open(self.record, "w").close()
+        sock = os.path.join(self.env["XDG_RUNTIME_DIR"], "keepass-picker", "agent.sock")
+        for cmd in ("insert", "fill"):
+            reply = raw_request(sock, {"cmd": cmd, "entry": "/Plain", "field": "Password"})
+            self.assertFalse(reply["ok"])
+        self.assertEqual(delivered(self.record), [])
 
 
 class NotesAreNotReachable(AgentTestCase):
@@ -553,8 +563,11 @@ class NotesAreNotReachable(AgentTestCase):
         sock = os.path.join(self.env["XDG_RUNTIME_DIR"], "keepass-picker",
                             "agent.sock")
         reply = raw_request(sock, {"cmd": "fill", "entry": "/Plain",
-                                   "sequence": "{USERNAME}{TAB}{PASSWORD}"})
-        self.assertTrue(reply["ok"])          # the allowed one still works
+                                   "expect_window": "0xabc",
+                                   "sequence": "{PASSWORD}{ENTER}"})
+        self.assertFalse(reply["ok"])
+        self.assertEqual(delivered(self.record), [])
+        self.assertTrue(self.ctl("fill", "/Plain")["ok"])
         self.assertEqual(delivered(self.record), ["u", SECRET])
 
     def test_arbitrary_fields_are_refused(self):
@@ -587,11 +600,13 @@ class WhatTheConfirmationPaneIsGiven(AgentTestCase):
     def row(self, term="Plain"):
         return self.ctl("search", term)["entries"][0]
 
-    def test_a_row_says_when_you_last_used_it(self):
+    def test_default_delivery_does_not_persist_usage(self):
         self.unlocked()
         self.assertIsNone(self.row()["last_used"])
         self.assertTrue(self.ctl("insert", "/Plain", "Password")["ok"])
-        self.assertIsInstance(self.row()["last_used"], float)
+        self.assertIsNone(self.row()["last_used"])
+        self.assertFalse(os.path.exists(os.path.join(
+            self.env["XDG_STATE_HOME"], "keepass-picker", "usage.json")))
 
     def test_target_names_the_window_and_carries_nothing_else(self):
         self.unlocked()
@@ -626,7 +641,7 @@ class ThePromptRunsThePathThatWasChecked(unittest.TestCase):
             os.environ["PATH"] = hostile_path(root) + os.pathsep + saved["PATH"]
             os.environ["FAKE_PIN"] = PROBE_PASSWORD
             agent.system_binary = lambda name: stub if name == "pinentry-qt" else None
-            self.assertEqual(agent.ask_password("probe.kdbx"), PROBE_PASSWORD)
+            self.assertEqual(agent.ask_password("probe.kdbx"), PROBE_PASSWORD.encode())
             self.assertFalse(os.path.exists(hijack_log(root)),
                              "a pinentry was found through PATH")
         finally:
@@ -753,6 +768,8 @@ class TheStatusFile(AgentTestCase):
 
 
 class FrecencyStore(AgentTestCase):
+    config = {"frecency": True}
+
     def path(self):
         return os.path.join(self.env["XDG_STATE_HOME"], "keepass-picker",
                             "usage.json")

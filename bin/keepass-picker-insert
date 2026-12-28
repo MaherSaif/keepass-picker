@@ -1,103 +1,111 @@
-#!/bin/bash
-# Paste a secret into the focused window.
-#
-# The secret arrives on STDIN and is never an argument: /proc/<pid>/cmdline is
-# world-readable to the same user and `ps` prints it.
-#
-# Derived from Omarchy's omarchy-menu-emoji-insert (MIT, (c) David Heinemeier
-# Hansson) -- the wl-copy --sensitive --foreground / paste key / kill shape is
-# its -- with voxtype's delivery lessons added: a configurable paste key and a
-# pre-type delay. Every element below earns its place; see CONTRIBUTING.md.
+#!/usr/bin/python3 -I
+"""Deliver stdin only to a required, focus-checked target; never secret argv."""
+import ctypes
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
 
-set -uo pipefail
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from keepass_agent import focused_window, system_binary, reap
 
-# /usr/bin only, never the caller's PATH: `cat` and `wl-copy` below are handed
-# the secret, and a user-writable directory early in PATH could put a fake of
-# either in front of the real one.
-export PATH=/usr/bin
 
-# True if root owns $1 and every directory above it, and none of them is
-# writable by anyone else -- so only root can have put the file there.
-root_controlled() {
-  local path=$1 owner mode
-  while :; do
-    read -r owner mode < <(stat -c '%u %a' -- "$path" 2>/dev/null) || return 1
-    (( owner == 0 && (8#$mode & 8#022) == 0 )) || return 1
-    [[ $path == / ]] && return 0
-    path=$(dirname -- "$path")
-  done
-}
+def die_with_parent():
+    """Linux resets PDEATHSIG on fork: establish it again in every child."""
+    parent = os.getppid()
+    if ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL, 0, 0, 0) != 0:
+        raise OSError("cannot bind delivery lifetime")
+    if os.getppid() != parent or parent == 1:
+        os.kill(os.getpid(), signal.SIGKILL)
 
-# The verified absolute path of a /usr/bin program; the caller runs that path.
-# Mirrors system_binary in keepass_agent.py.
-system_binary() {
-  local link="/usr/bin/$1" real
-  [[ -n $1 && $1 != */* && $1 != . && $1 != .. ]] || return 1
-  real=$(readlink -e -- "$link") || return 1
-  [[ -f $real && -x $real ]] || return 1
-  [[ $(stat -c '%u' -- "$link") == 0 ]] || return 1
-  root_controlled /usr/bin && root_controlled "$real" || return 1
-  printf '%s\n' "$real"
-}
 
-wl_copy=$(system_binary wl-copy) || { echo "keepass-picker-insert: no root-owned wl-copy in /usr/bin" >&2; exit 1; }
-wtype=$(system_binary wtype) || { echo "keepass-picker-insert: no root-owned wtype in /usr/bin" >&2; exit 1; }
+def main():
+    die_with_parent()
+    expected = os.environ.get("KEEPASS_PICKER_EXPECT_WINDOW", "")
+    if not expected:
+        return 3
 
-paste_key="${KEEPASS_PICKER_PASTE_KEY:-shift+Insert}"
-pre_type_delay="${KEEPASS_PICKER_PRE_TYPE_DELAY:-0.15}"
-expect_window="${KEEPASS_PICKER_EXPECT_WINDOW:-}"
+    def focused():
+        return focused_window().get("address") == expected
 
-# The delay is how long the secret sits in the clipboard before the paste key.
-# The agent clamps it; so does this, in case something else set the variable.
-[[ $pre_type_delay =~ ^([01](\.[0-9]+)?|2(\.0+)?)$ ]] || pre_type_delay=0.15
+    if not focused():
+        return 3
+    wtype = system_binary("wtype")
+    hyprctl = system_binary("hyprctl")
+    if not wtype or not hyprctl:
+        return 1
+    try:
+        delay = float(os.environ.get("KEEPASS_PICKER_PRE_TYPE_DELAY", "0.15"))
+        if not 0 <= delay <= 2:
+            return 1
+        devices = subprocess.run([hyprctl, "devices", "-j"], capture_output=True,
+                                 text=True, timeout=3, check=True)
+        keyboards = json.loads(devices.stdout).get("keyboards", [])
+        # wtype keycodes are safe only for the currently active unmodified US
+        # map. A configured secondary layout is fine, an active one is not.
+        layout_safe = bool(keyboards) and all(
+            k.get("active_keymap") == "English (US)" and
+            not any(k.get("variant", "").split(",")) for k in keyboards)
+        secret = sys.stdin.buffer.read()
+        if not secret:
+            return 1
+        # Controls are unsafe even through clipboard paste. Decode strictly so
+        # malformed text cannot acquire different meaning in the target.
+        text = secret.decode("utf-8")
+        if any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in text):
+            return 1
+        direct = layout_safe and all(32 <= c <= 126 for c in secret)
+        del text
+        clipboard = not direct
+        if clipboard and os.environ.get("KEEPASS_PICKER_CLIPBOARD_FALLBACK") != "1":
+            return 1
+        time.sleep(delay)
+        if not focused():
+            return 3
+        if not clipboard:
+            try:
+                result = subprocess.run([wtype, "-"], input=secret, timeout=5,
+                                        stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL,
+                                        preexec_fn=die_with_parent)
+            finally:
+                del secret
+            return 0 if result.returncode == 0 else 1
+        wl_copy = system_binary("wl-copy")
+        if not wl_copy:
+            return 1
+        copy = subprocess.Popen([wl_copy, "--type", "text/plain", "--sensitive",
+                                 "--foreground"], stdin=subprocess.PIPE,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, start_new_session=True,
+                                preexec_fn=die_with_parent)
+        try:
+            copy.stdin.write(secret)
+            copy.stdin.close()
+            del secret
+            time.sleep(0.15)
+            if copy.poll() is not None or not focused():
+                return 3
+            parts = os.environ.get("KEEPASS_PICKER_PASTE_KEY", "shift+Insert").split("+")
+            args = [wtype]
+            for mod in parts[:-1]:
+                if mod not in ("ctrl", "shift", "alt", "logo"):
+                    return 1
+                args.extend(["-M", mod])
+            args.extend(["-k", parts[-1]])
+            for mod in reversed(parts[:-1]):
+                args.extend(["-m", mod])
+            result = subprocess.run(args, timeout=5, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL)
+            time.sleep(0.2)
+            return 0 if result.returncode == 0 else 1
+        finally:
+            reap(copy, 0)
+    except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
+        return 1
 
-# The window the caller confirmed the paste for, re-checked here right before
-# the key is pressed: the wait for the virtual keyboard below is exactly when
-# a focus change would otherwise slip through. Unknown counts as moved.
-focus_is() {
-  local hyprctl
-  [[ -n $expect_window ]] || return 0
-  hyprctl=$(system_binary hyprctl) || return 1
-  [[ $("$hyprctl" activewindow -j 2>/dev/null | /usr/bin/python3 -I -c '
-import json, sys
-try: print(json.load(sys.stdin).get("address", ""))
-except Exception: print("")') == "$expect_window" ]]
-}
 
-focus_is || { echo "keepass-picker-insert: focus moved; nothing pasted" >&2; exit 3; }
-
-secret=$(cat)
-[[ -n $secret ]] || { echo "keepass-picker-insert: nothing on stdin" >&2; exit 1; }
-
-# Split "ctrl+shift+v" into wtype modifier flags plus the final key.
-IFS='+' read -ra parts <<<"$paste_key"
-key="${parts[-1]}"
-unset 'parts[-1]'
-press=() release=()
-for mod in "${parts[@]}"; do
-  press+=(-M "$mod")
-  release+=(-m "$mod")
-done
-
-# --sensitive is what keeps this out of ~/.local/state/omarchy/clipboard-history.json.
-# --foreground plus the kill means the clipboard owner dies, so the secret
-# leaves the clipboard entirely rather than lingering there.
-printf '%s' "$secret" | "$wl_copy" --type text/plain --sensitive --foreground &
-copy_pid=$!
-unset secret
-# However this script ends -- a signal, the agent dying, an error below -- the
-# clipboard owner dies with it, so the secret never outlives the paste.
-trap 'kill "$copy_pid" 2>/dev/null; wait "$copy_pid" 2>/dev/null' EXIT
-trap 'exit 130' INT TERM HUP
-
-# Virtual keyboards need a moment to attach; without this the keystroke is
-# delivered before the compositor is listening.
-sleep "$pre_type_delay"
-
-focus_is || { echo "keepass-picker-insert: focus moved; nothing pasted" >&2; exit 3; }
-
-# Paste rather than type: wtype emits the wrong symbols under non-US keymaps,
-# and that corruption is invisible on a string you cannot see.
-"$wtype" "${press[@]}" -k "$key" "${release[@]}" 2>/dev/null || true
-
-sleep 0.2
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -156,6 +156,16 @@ def system_binary(name):
 
 
 keepass_agent.system_binary = system_binary
+class UnlockedDesktop:
+    generation = 0
+    def poll(self):
+        return False
+
+    def close(self):
+        pass
+
+keepass_agent.LockMonitor = UnlockedDesktop
+keepass_agent.focused_window = lambda: dict(address="0xabc", title="Probe", **{{"class": "probe"}})
 # The stub pinentry reads the probe password from FAKE_PIN, which the agent's
 # environment allowlist would otherwise drop.
 keepass_agent.KEEP_ENV = keepass_agent.KEEP_ENV + ("FAKE_PIN",)
@@ -179,7 +189,7 @@ def plugin_tree(root, pinentry):
     """
     bindir = plugin_bin(root)
     os.makedirs(bindir, exist_ok=True)
-    for name in ("keepass-picker-ctl", "keepass_agent.py", "keepass_rank.py"):
+    for name in ("keepass-picker-ctl", "keepass_agent.py", "keepass_rank.py", "keepass_lock.py"):
         shutil.copy2(os.path.join(BIN, name), bindir)
     stubs = {"pinentry": pinentry}
     stubdir = os.path.join(root, "bin")

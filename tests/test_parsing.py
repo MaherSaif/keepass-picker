@@ -75,15 +75,6 @@ class ErrorExtraction(unittest.TestCase):
         self.assertEqual(ka.first_error("probe.kdbx> "), "")
 
 
-class AssuanDecoding(unittest.TestCase):
-    def test_percent_escapes_are_decoded(self):
-        self.assertEqual(ka.unescape_assuan("a%25b"), "a%b")
-        self.assertEqual(ka.unescape_assuan("a%0Ab"), "a\nb")
-
-    def test_plain_password_passes_through(self):
-        self.assertEqual(ka.unescape_assuan("correct horse"), "correct horse")
-
-
 class Config(unittest.TestCase):
     def test_defaults_apply_when_no_file_exists(self):
         env = dict(os.environ, XDG_CONFIG_HOME="/nonexistent-kp-test")
@@ -105,84 +96,18 @@ class Config(unittest.TestCase):
         self.assertNotIn("password", " ".join(ka.DEFAULTS).lower())
 
 
-class PasteKeyParsing(unittest.TestCase):
-    """The insert helper splits `ctrl+shift+v` into wtype's flags."""
+    def test_malformed_privacy_options_cannot_opt_in(self):
+        for value in ("false", "true", 1, [], None):
+            with self.subTest(value=value):
+                keys = ("search_notes", "frecency", "clipboard_fallback")
+                cfg = ka.validate_config(dict.fromkeys(keys, value))
+                self.assertFalse(any(cfg[key] for key in keys))
 
-    def parse(self, paste_key):
-        script = (
-            'IFS="+" read -ra parts <<<"$1"\n'
-            'key="${parts[-1]}"; unset "parts[-1]"\n'
-            'press=(); release=()\n'
-            'for mod in "${parts[@]}"; do press+=(-M "$mod"); release+=(-m "$mod"); done\n'
-            'echo "${press[@]} -k $key ${release[@]}"\n')
-        return subprocess.run(["bash", "-c", script, "-", paste_key],
-                              capture_output=True, text=True).stdout.strip()
-
-    def test_single_modifier(self):
-        self.assertEqual(self.parse("shift+Insert"), "-M shift -k Insert -m shift")
-
-    def test_two_modifiers(self):
-        self.assertEqual(self.parse("ctrl+shift+v"),
-                         "-M ctrl -M shift -k v -m ctrl -m shift")
-
-    def test_bare_key(self):
-        self.assertEqual(self.parse("Insert"), "-k Insert")
-
-
-class InsertHelperContract(unittest.TestCase):
-    """Pin the flags that make the paste safe. See docs/HANDOVER.md."""
-
-    @classmethod
-    def setUpClass(cls):
-        with open(os.path.join(REPO, "bin", "keepass-picker-insert")) as fh:
-            cls.src = fh.read()
-
-    def test_marks_the_clipboard_sensitive(self):
-        # Without this the password lands in
-        # ~/.local/state/omarchy/clipboard-history.json in plaintext.
-        # Checked on the command lines themselves: the comment explaining the
-        # flag once satisfied a whole-file search after the flag was removed.
-        calls = [line for line in self.src.splitlines()
-                 if '"$wl_copy"' in line and not line.lstrip().startswith("#")]
-        self.assertTrue(calls, "no wl-copy call found")
-        for line in calls:
-            self.assertIn("--sensitive", line)
-
-    def test_pins_path_before_running_anything(self):
-        # `cat` and `wl-copy` are handed the secret. A fake of either in a
-        # user-writable directory early in PATH would receive it.
-        self.assertIn("\nexport PATH=/usr/bin\n", self.src)
-        pinned = self.src.index("\nexport PATH=/usr/bin\n")
-        self.assertLess(pinned, self.src.index("secret=$(cat)"))
-        self.assertLess(pinned, self.src.index("wl_copy=$(system_binary wl-copy)"))
-
-    def test_runs_the_verified_paths_not_the_names(self):
-        for line in self.src.splitlines():
-            if line.lstrip().startswith("#"):
-                continue
-            with self.subTest(line=line):
-                self.assertNotRegex(line, r"(^\s*|[|;&]\s*)(wl-copy|wtype)(\s|$)",
-                                    "a helper run by name, not by verified path")
-        self.assertIn('"$wl_copy" --type', self.src)
-        self.assertIn('"$wtype" "${press[@]}"', self.src)
-
-    def test_owns_the_clipboard_in_the_foreground_and_kills_it(self):
-        # So the secret leaves the clipboard rather than lingering there.
-        self.assertIn("--foreground", self.src)
-        self.assertIn('kill "$copy_pid"', self.src)
-
-    def test_reads_the_secret_from_stdin(self):
-        self.assertIn("secret=$(cat)", self.src)
-
-    def test_never_uses_the_unsafe_omarchy_helper(self):
-        # omarchy-clipboard-paste-text calls plain wl-copy: no --sensitive.
-        self.assertNotIn("omarchy-clipboard-paste-text", self.src)
-
-    def test_pastes_rather_than_types(self):
-        # wtype emits wrong symbols under non-US keymaps, and that corruption
-        # is invisible on a string you cannot see.
-        self.assertIn("-k ", self.src)
-        self.assertNotRegex(self.src, r"wtype\s+\"\$secret\"")
+    def test_invalid_timeouts_do_not_disable_locking(self):
+        for value in (0, -1, float("nan"), float("inf"), "never"):
+            cfg = ka.validate_config(dict(idle_timeout=value, absolute_timeout=value))
+            self.assertGreater(cfg["idle_timeout"], 0)
+            self.assertGreater(cfg["absolute_timeout"], 0)
 
 
 class FillSequences(unittest.TestCase):
@@ -476,34 +401,13 @@ class HelpersComeFromUsrBinOnly(unittest.TestCase):
 
 
 class TheInsertHelperGuardsThePaste(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        with open(os.path.join(REPO, "bin", "keepass-picker-insert")) as fh:
-            cls.src = fh.read()
-
-    def test_the_clipboard_owner_dies_however_the_helper_ends(self):
-        self.assertRegex(self.src, r"trap 'kill \"\$copy_pid\"[^']*' EXIT")
-        self.assertLess(self.src.index("copy_pid=$!"), self.src.index("trap 'kill"))
-
-    def test_focus_is_checked_before_the_secret_is_read_and_before_the_key(self):
-        first = self.src.index("focus_is ||")
-        self.assertLess(first, self.src.index("secret=$(cat)"))
-        last = self.src.rindex("focus_is ||")
-        self.assertLess(self.src.index('sleep "$pre_type_delay"'), last)
-        self.assertLess(last, self.src.index('"$wtype" "${press[@]}"'))
-
     def test_a_mismatched_window_refuses_before_touching_the_clipboard(self):
         # Runs the real helper: it exits before wl-copy, so no clipboard.
-        proc = subprocess.run(["/usr/bin/bash", os.path.join(REPO, "bin", "keepass-picker-insert")],
+        proc = subprocess.run([os.path.join(REPO, "bin", "keepass-picker-insert")],
                               input="probe", capture_output=True, text=True,
                               env=dict(os.environ, KEEPASS_PICKER_EXPECT_WINDOW="0xnotawindow"),
                               timeout=20)
         self.assertEqual(proc.returncode, 3, proc.stderr)
-        self.assertIn("focus moved", proc.stderr)
-
-    def test_the_delay_is_clamped(self):
-        self.assertIn("[[ $pre_type_delay =~ ^([01](\\.[0-9]+)?|2(\\.0+)?)$ ]] || pre_type_delay=0.15\n",
-                      self.src)
 
 
 class BarWidgetRunsNoProcess(unittest.TestCase):

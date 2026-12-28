@@ -9,8 +9,8 @@
 #   keepass-picker-ctl status
 #   keepass-picker-ctl unlock
 #   keepass-picker-ctl search <term>
-#   keepass-picker-ctl insert <entry-path> [field] [expect-window]
-#   keepass-picker-ctl fill <entry-path> [expect-window]
+#   keepass-picker-ctl insert <entry-path> <field> <expect-window>
+#   keepass-picker-ctl fill <entry-path> <expect-window>
 #   keepass-picker-ctl target
 #   keepass-picker-ctl lock
 #   keepass-picker-ctl configure          # pick the database
@@ -147,9 +147,7 @@ ensure_agent() {
   [[ -S $SOCKET ]] || die "keepass-agent did not start (see $RUNTIME_DIR/agent.log)"
 }
 
-# $2 is the reply deadline in seconds. Everything except `unlock` is a machine
-# answering a machine and must fail fast; `unlock` waits on a human at a
-# pinentry dialog.
+# $2 is the reply deadline in seconds. Unlock and delivery wait for pinentry.
 send() {
   ensure_agent
   printf '%s\n' "$1" | /usr/bin/python3 -I -c '
@@ -210,13 +208,13 @@ case "$cmd" in
     send "$(json_with_window cmd search term "${1:-}")"
     ;;
   insert)
-    [[ $# -ge 1 ]] || die "usage: keepass-picker-ctl insert <entry-path> [field] [expect-window-address]"
+    [[ $# -eq 3 && -n $3 ]] || die "usage: keepass-picker-ctl insert <entry-path> <field> <expect-window-address>"
     send "$(json_request cmd insert entry "$1" field "${2:-Password}" expect_window "${3:-}")" 60
     ;;
   fill)
     # The whole sequence -- username, Tab, password -- in one action, guarded
     # against the focus moving between steps.
-    [[ $# -ge 1 ]] || die "usage: keepass-picker-ctl fill <entry-path> [expect-window-address]"
+    [[ $# -eq 2 && -n $2 ]] || die "usage: keepass-picker-ctl fill <entry-path> <expect-window-address>"
     send "$(json_request cmd fill entry "$1" expect_window "${2:-}")" 60
     ;;
   *) die "unknown command: $cmd" ;;

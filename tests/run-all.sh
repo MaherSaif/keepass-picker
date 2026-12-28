@@ -62,9 +62,11 @@ run_step "omarchy plugin validate ."                        omarchy plugin valid
 run_step "qmllint (every QML file, from a glob)"            bash -c \
   'qmllint -I "${OMARCHY_PATH:-/usr/share/omarchy}/shell" ./*.qml'
 run_step "shellcheck-free syntax check on bin/"             bash -c \
-  'for f in bin/keepass-picker-ctl bin/keepass-picker-insert; do bash -n "$f" || exit 1; done
+  'bash -n bin/keepass-picker-ctl && bash -n tests/live-paste.sh || exit 1
    python3 -c "import ast,sys; [ast.parse(open(f).read()) for f in sys.argv[1:]]" \
-     bin/keepass_agent.py bin/keepass-agent'
+     bin/*.py bin/keepass-agent bin/keepass-picker-insert'
+run_step "delivery security" python3 -m unittest discover -s tests -p test_delivery.py
+run_step "lock security" python3 -m unittest discover -s tests -p test_locks.py
 
 printf '\n%-4s %-48s %-8s %s\n' "#" "STEP" "RESULT" "SECONDS"
 printf -- '%.0s-' {1..74}; echo
@@ -77,9 +79,9 @@ printf -- '%.0s-' {1..74}; echo
 printf '%-4s %-48s %-8s %s\n' "" "TOTAL" "$( ((overall == 0)) && echo PASS || echo FAIL)" "$total"
 
 # Read the suites' own footers rather than trusting a number written by hand.
-passed=$(grep -ho '^Ran [0-9]* test' "$LOG_DIR"/step-{1,2,3,4,5}.log 2>/dev/null \
+passed=$(grep -ho '^Ran [0-9]* test' "$LOG_DIR"/step-{1,2,3,4,5,9,10}.log 2>/dev/null \
          | awk '{s += $2} END {print s + 0}')
-failed=$(grep -hoE '(failures|errors)=[0-9]+' "$LOG_DIR"/step-{1,2,3,4,5}.log 2>/dev/null \
+failed=$(grep -hoE '(failures|errors)=[0-9]+' "$LOG_DIR"/step-{1,2,3,4,5,9,10}.log 2>/dev/null \
          | awk -F= '{s += $2} END {print s + 0}')
 echo
 echo "python suites: $passed tests ran, $failed failed"
