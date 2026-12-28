@@ -10,7 +10,7 @@ questions.
 ## Before you fill
 
 Press `Super+Shift+K` after binding the shortcut below. Choose an entry and
-check **both the entry and destination** in the separate pinentry dialog.
+check **both the entry and destination** in the default pinentry confirmation.
 Cancel unexpected requests. The picker refuses delivery without a focused
 window and stops if the target changes during confirmation.
 
@@ -150,11 +150,17 @@ to open the picker.
 `~/.config/keepass-picker/config.json`. It holds a database path and settings,
 never a password.
 
+Set `"confirm_delivery": false` to skip confirmation for both single fields
+and full logins. **Any process running as you can then trigger autofill into
+the focused window while the vault is unlocked.** Focus checks and automatic
+locking still apply. Remove the setting or set it to `true` to restore prompts.
+
 | Key | Default | |
 |---|---|---|
 | `database` | `""` | Absolute path to the `.kdbx` |
 | `idle_timeout` | `300` | Seconds without delivery before lock |
 | `absolute_timeout` | `1800` | Maximum seconds per unlock. Both timers require 1–604800 seconds; invalid values restore defaults |
+| `confirm_delivery` | `true` | Ask before each delivery; only JSON `false` disables the prompt |
 | `clipboard_fallback` | `false` | Allow sensitive paste only for unsupported layouts or characters |
 | `search_notes` | `false` | Opt into KeePassXC native search, including notes |
 | `allowed_fields` | `["UserName", "Password"]` | The only fields the agent will fetch and type |

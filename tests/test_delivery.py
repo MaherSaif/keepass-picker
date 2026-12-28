@@ -47,6 +47,30 @@ class DeliveryTests(unittest.TestCase):
         self.approve_delivery.assert_not_called()
         self.agent.vault.field.assert_not_called()
 
+    def test_local_opt_out_skips_prompt_for_insert_and_fill(self):
+        self.agent.cfg["confirm_delivery"] = False
+        self.assertTrue(self.deliver()["ok"])
+        self.assertTrue(self.deliver([("field", "UserName"), ("key", "Tab"),
+                                      ("field", "Password")])["ok"])
+        self.approve_delivery.assert_not_called()
+        self.assertEqual(self.paste.call_count, 3)
+
+    def test_opt_out_still_blocks_changed_focus(self):
+        self.agent.cfg["confirm_delivery"] = False
+        self.focused_window.side_effect = [self.target, {"address": "0xbad"}]
+        self.assertFalse(self.deliver()["ok"])
+        self.agent.vault.field.assert_not_called()
+        self.paste.assert_not_called()
+
+    def test_request_or_malformed_setting_cannot_waive_confirmation(self):
+        self.approve_delivery.return_value = False
+        for value in (True, None, 0, "false", [], {}):
+            with self.subTest(value=value):
+                self.agent.cfg["confirm_delivery"] = value
+                self.assertFalse(self.deliver(request={
+                    "expect_window": "0x123", "confirm_delivery": False})["ok"])
+        self.agent.vault.field.assert_not_called()
+
     def test_cancellation_reads_no_secret(self):
         self.approve_delivery.return_value = False
         self.assertFalse(self.deliver()["ok"])

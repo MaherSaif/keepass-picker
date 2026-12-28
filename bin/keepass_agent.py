@@ -12,7 +12,7 @@ Contract with callers, and the reason the agent exists at all:
 
     THE AGENT NEVER RETURNS A SECRET OVER THE SOCKET.
 
-Search returns metadata. Delivery requires separate approval and a verified
+Search returns metadata. Delivery defaults to separate approval and requires a verified
 window. The socket does not isolate processes running under the same UID.
 """
 
@@ -48,6 +48,7 @@ DEFAULTS = {
     "database": "",
     "idle_timeout": 300,
     "absolute_timeout": 1800,
+    "confirm_delivery": True,
     "clipboard_fallback": False,
     "pre_type_delay": 0.15,
     "paste_key": "shift+Insert",
@@ -1352,9 +1353,11 @@ class Agent:
         if target.get("address") != expected:
             return failed("focus moved before pasting")
 
-        if not approve_delivery(entry, target, self.cfg,
-                                [value if kind == "field" else f"[{value}]" for kind, value in steps]):
-            return failed("delivery approval cancelled")
+        # Only a literal false in local config can waive approval, never IPC.
+        if self.cfg.get("confirm_delivery") is not False:
+            fields = [value if kind == "field" else f"[{value}]" for kind, value in steps]
+            if not approve_delivery(entry, target, self.cfg, fields):
+                return failed("delivery approval cancelled")
         self.expire_if_idle()
         if not self.vault.unlocked:
             return failed("vault locked")
