@@ -451,8 +451,16 @@ class Vault:
             info[key] = value.split("\n", 1)[0] + " ⏎…" if "\n" in value else value
         return info
 
+    def totp(self, entry):
+        """Ask KeePassXC for the current code, never the stored OTP seed."""
+        code = "\n".join(self.run(f"show -t -- {kpquote(entry)}")).strip("\n")
+        # The interactive CLI also writes diagnostics to the same stream.
+        if not re.fullmatch(r"[0-9]{6,10}|[23456789BCDFGHJKMNPQRTVWXY]{5}", code):
+            raise LockedError("no valid TOTP code")
+        return code
+
     def field(self, entry, name):
-        """Fetch one attribute. The only method that yields a secret."""
+        """Fetch one attribute."""
         out = self.run(f"show -a {kpquote(name)} -- {kpquote(entry)}")
         for ln in out:
             if "Could not find entry with path" in ln:
@@ -1266,11 +1274,15 @@ class Agent:
                         "error": f"{name} is not a field this agent will type"}
             return self.deliver(entry, [("field", name)], request)
 
-        if cmd == "fill":
+        if cmd in ("fill", "totp"):
             self.require_unlocked()
             entry = str(request.get("entry", ""))
             if not entry:
                 return {"ok": False, "error": "no entry given"}
+            if cmd == "totp":
+                if not self.field_allowed("Password"):
+                    return {"ok": False, "error": "credential delivery disabled"}
+                return self.deliver(entry, [("totp", "TOTP")], request)
             if "sequence" in request:
                 return {"ok": False, "error": "fill sequence must come from configuration"}
             steps = parse_sequence(self.cfg["fill_sequence"])
@@ -1407,10 +1419,13 @@ class Agent:
                 continue
 
             try:
-                secret = self.vault.field(entry, value)
+                secret = (self.vault.totp(entry) if kind == "totp"
+                          else self.vault.field(entry, value))
             except MissingEntry:
                 return failed("no such entry; delivery stopped")
             except LockedError:
+                if kind == "totp":
+                    return failed("No 2FA code available. Check TOTP setup in KeePassXC.")
                 return failed("could not read field; delivery stopped")
             self.expire_if_idle()
             if not self.vault.unlocked:

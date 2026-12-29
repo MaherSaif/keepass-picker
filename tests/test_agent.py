@@ -23,7 +23,7 @@ from helpers import (BIN, HIJACKABLE, INJECTED_ENV, PROBE_ENTRIES,      # noqa: 
                      fake_pinentry, helper_env_path, hijack_log, hostile_env,
                      hostile_path, make_vault, make_vault_at, plugin_bin,
                      plugin_ctl, plugin_tree, read_env_file, recording_insert,
-                     sandbox, sandbox_env, stop_agent, write_config)
+                     run_cli, sandbox, sandbox_env, stop_agent, write_config)
 
 sys.path.insert(0, BIN)
 import keepass_agent as agent                                     # noqa: E402
@@ -550,10 +550,36 @@ class TheFocusGuard(AgentTestCase):
         self.unlocked()
         open(self.record, "w").close()
         sock = os.path.join(self.env["XDG_RUNTIME_DIR"], "keepass-picker", "agent.sock")
-        for cmd in ("insert", "fill"):
+        for cmd in ("insert", "fill", "totp"):
             reply = raw_request(sock, {"cmd": cmd, "entry": "/Plain", "field": "Password"})
             self.assertFalse(reply["ok"])
         self.assertEqual(delivered(self.record), [])
+
+
+class TotpDelivery(AgentTestCase):
+    def test_only_the_generated_code_reaches_the_target(self):
+        xml = os.path.join(self.root, "otp.xml")
+        database = os.path.join(self.root, "otp.kdbx")
+        with open(xml, "w") as fh:
+            fh.write("""<KeePassFile><Meta/><Root><Group><Name>Root</Name>
+                <Entry><String><Key>Title</Key><Value>Test OTP</Value></String>
+                <String><Key>otp</Key><Value>otpauth://totp/Test?secret=JBSWY3DPEHPK3PXP</Value></String>
+                </Entry><Entry><String><Key>Title</Key><Value>None</Value></String></Entry>
+                </Group></Root></KeePassFile>""")
+        run_cli(["import", "-p", xml, database], f"{PROBE_PASSWORD}\n{PROBE_PASSWORD}\n")
+        write_config(self.root, database=database)
+        self.unlocked()
+        open(self.record, "w").close()
+        self.assertFalse(self.ctl("totp", "/None", "0xabc")["ok"])
+        self.assertFalse(self.ctl("totp", "/Test OTP", "0xstale")["ok"])
+        self.assertEqual(delivered(self.record), [])
+
+        reply = self.ctl("totp", "/Test OTP", "0xabc")
+        self.assertTrue(reply["ok"], reply)
+        code, = delivered(self.record)
+        self.assertRegex(code, r"^[0-9]{6}$")
+        self.assertNotIn(code, json.dumps(reply))
+        self.assertNotIn("JBSWY3DPEHPK3PXP", json.dumps(reply))
 
 
 class NotesAreNotReachable(AgentTestCase):

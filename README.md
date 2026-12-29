@@ -111,6 +111,7 @@ may take longer while the agent reads usernames and URLs.
 | `Enter` | Type the **password** into the window you came from |
 | `Shift+Enter` | Type the **username** |
 | `Ctrl+Enter` | Type **both** — username, Tab, password |
+| `Alt+Enter` | Type the current **2FA code** from KeePassXC. Requires TOTP setup and password delivery permission. |
 | `↑` `↓` / `Tab` `Shift+Tab` | Move through the results |
 | `Ctrl+U` | Open the entry's URL (`http`/`https` only) |
 | `Ctrl+L` | Lock the vault |

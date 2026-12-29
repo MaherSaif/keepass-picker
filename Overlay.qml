@@ -482,8 +482,8 @@ Item {
     var entryPath = resultModel.get(root.selectedIndex).entryPath
     var target = root.targetAddress
     root.dismiss()
-    if (mode === "fill")
-      Quickshell.execDetached(root.ctl(["fill", entryPath, target]))
+    if (mode === "fill" || mode === "totp")
+      Quickshell.execDetached(root.ctl([mode, entryPath, target]))
     else
       Quickshell.execDetached(root.ctl(["insert", entryPath, field || "Password", target]))
   }
@@ -551,6 +551,7 @@ Item {
     return [{ name: "Enter",      what: "password" },
             { name: "Shift+Enter", what: "username" },
             { name: "Ctrl+Enter",  what: "both" },
+            { name: "Alt+Enter",   what: "2FA" },
             { name: "Ctrl+L",      what: "lock" }]
   }
 
@@ -681,7 +682,8 @@ Item {
           } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
             // Enter delivers; the modifier picks the field. One rule, and the
             // same rule in every window.
-            if (event.modifiers & Qt.ControlModifier) root.deliver("fill")
+            if (event.modifiers & Qt.AltModifier) root.deliver("totp")
+            else if (event.modifiers & Qt.ControlModifier) root.deliver("fill")
             else if (event.modifiers & Qt.ShiftModifier) root.deliver("insert", "UserName")
             else root.activate()
             event.accepted = true
@@ -1213,7 +1215,7 @@ Item {
             visible: root.footerHints.length > 0
             topPadding: Style.spacing.lg
             bottomPadding: Style.spacing.xs
-            spacing: Style.spacing.huge
+            spacing: Style.spacing.lg
 
             Repeater {
               model: root.footerHints

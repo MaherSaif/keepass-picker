@@ -11,6 +11,7 @@
 #   keepass-picker-ctl search <term>
 #   keepass-picker-ctl insert <entry-path> <field> <expect-window>
 #   keepass-picker-ctl fill <entry-path> <expect-window>
+#   keepass-picker-ctl totp <entry-path> <expect-window>
 #   keepass-picker-ctl target
 #   keepass-picker-ctl lock
 #   keepass-picker-ctl forget             # lock and erase fingerprint cache
@@ -231,11 +232,9 @@ case "$cmd" in
     [[ $# -eq 3 && -n $3 ]] || die "usage: keepass-picker-ctl insert <entry-path> <field> <expect-window-address>"
     send "$(json_request cmd insert entry "$1" field "${2:-Password}" expect_window "${3:-}")" 60
     ;;
-  fill)
-    # The whole sequence -- username, Tab, password -- in one action, guarded
-    # against the focus moving between steps.
-    [[ $# -eq 2 && -n $2 ]] || die "usage: keepass-picker-ctl fill <entry-path> <expect-window-address>"
-    send "$(json_request cmd fill entry "$1" expect_window "${2:-}")" 60
+  fill|totp)
+    [[ $# -eq 2 && -n $2 ]] || die "usage: keepass-picker-ctl $cmd <entry-path> <expect-window-address>"
+    send "$(json_request cmd "$cmd" entry "$1" expect_window "$2")" 60
     ;;
   *) die "unknown command: $cmd" ;;
 esac
