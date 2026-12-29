@@ -101,8 +101,8 @@ Your `.kdbx` is never modified, so there is nothing to undo there.
 
 ## Using it
 
-Open the picker. If the vault is locked, the master-password prompt appears
-straight away. Once unlocked, type to narrow the list. The first search
+Open the picker and unlock with your password or a session fingerprint.
+Once unlocked, type to narrow the list. The first search
 may take longer while the agent reads usernames and URLs.
 
 | Key | |
@@ -128,6 +128,26 @@ with confidence and nothing that would need hiding.
 
 The bar glyph is a padlock: closed while locked, open while unlocked. Click it
 to open the picker.
+
+## Fingerprint unlock for this desktop session
+
+Install `fprintd`, `python-gobject` and `libnotify`, enroll a finger, and set
+`"fingerprint_unlock": true` in `~/.config/keepass-picker/config.json`.
+Enter your master password once. After the vault locks, reopen the picker
+and touch the reader when asked. A failed scan, unavailable reader or
+10-second timeout brings back the password prompt. If your password changed,
+retry with the new password. Autofill confirmation is independent.
+
+Locking the vault (including `Ctrl+L` and screen lock) keeps the password
+in a separate helper's locked, non-dumpable memory. This trades some protection
+for convenience. The helper uses a private socket pair and requires a fresh
+fprintd match before releasing the password to the agent. It does not store
+a keyring item or change the database. Only scan when you requested an unlock.
+
+To lock **and erase** the session password immediately, run
+`~/.config/omarchy/plugins/mkelk.keepass-picker/bin/keepass-picker-ctl forget`.
+Changing databases, disabling the feature on reload, stopping the agent or
+ending the graphical session also clears it.
 
 ## Security
 
@@ -165,6 +185,7 @@ locking still apply. Remove the setting or set it to `true` to restore prompts.
 | `database` | `""` | Absolute path to the `.kdbx` |
 | `idle_timeout` | `300` | Seconds without delivery before lock |
 | `absolute_timeout` | `1800` | Maximum seconds per unlock. Both timers require 1–604800 seconds; invalid values restore defaults |
+| `fingerprint_unlock` | `false` | Remember the password in memory for biometric unlock during this session |
 | `confirm_delivery` | `true` | Ask before each delivery; only JSON `false` disables the prompt |
 | `clipboard_fallback` | `false` | Allow sensitive paste only for unsupported layouts or characters |
 | `search_notes` | `false` | Opt into KeePassXC native search, including notes |

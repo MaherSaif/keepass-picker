@@ -19,6 +19,7 @@ def frame(obj, opcode, payload=b""):
 
 
 class Monitor:
+    ready = True
     generation = 0
     locked = False
 
@@ -46,6 +47,7 @@ def agent():
     a.cfg = {"idle_timeout": 300, "absolute_timeout": 1800}
     a.last_activity = a.unlocked_since = 100.0
     a.lock_monitor = Monitor()
+    a.fingerprint = ka.Session()
     a.monitor_generation = a.lock_generation = 0
     a.expiring = False
     a.vault = Vault()

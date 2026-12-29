@@ -166,6 +166,7 @@ def system_binary(name):
 
 keepass_agent.system_binary = system_binary
 class UnlockedDesktop:
+    ready = True
     generation = 0
     def poll(self):
         return False
@@ -198,7 +199,8 @@ def plugin_tree(root, pinentry):
     """
     bindir = plugin_bin(root)
     os.makedirs(bindir, exist_ok=True)
-    for name in ("keepass-picker-ctl", "keepass_agent.py", "keepass_rank.py", "keepass_lock.py"):
+    for name in ("keepass-picker-ctl", "keepass_agent.py", "keepass_rank.py", "keepass_lock.py",
+                 "keepass_fingerprint.py"):
         shutil.copy2(os.path.join(BIN, name), bindir)
     stubs = {"pinentry": pinentry}
     stubdir = os.path.join(root, "bin")

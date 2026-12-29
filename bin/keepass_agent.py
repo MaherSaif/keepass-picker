@@ -36,6 +36,7 @@ import fcntl
 
 import keepass_rank as rank
 from keepass_lock import LockMonitor
+from keepass_fingerprint import Session
 
 APP = "keepass-picker"
 
@@ -48,6 +49,7 @@ DEFAULTS = {
     "idle_timeout": 300,
     "absolute_timeout": 1800,
     "confirm_delivery": True,
+    "fingerprint_unlock": False,
     "clipboard_fallback": False,
     "pre_type_delay": 0.15,
     "paste_key": "shift+Insert",
@@ -105,7 +107,7 @@ def validate_config(cfg):
     number("fill_step_delay", 0.0, MAX_DELAY)
     number("idle_timeout", 1.0, 86400.0 * 7)
     number("absolute_timeout", 1.0, 86400.0 * 7)
-    for key in ("clipboard_fallback", "search_notes", "frecency"):
+    for key in ("clipboard_fallback", "search_notes", "frecency", "fingerprint_unlock"):
         cfg[key] = cfg.get(key) is True
     number("max_results", 1, 1000)
     cfg["max_results"] = int(cfg["max_results"])
@@ -1111,6 +1113,7 @@ class Agent:
         self.last_activity = time.monotonic()
         self.unlocked_since = None
         self.lock_monitor = LockMonitor()
+        self.fingerprint = Session()
         self.monitor_generation = self.lock_monitor.generation
         self.lock_generation = 0
         self.expiring = False
@@ -1178,7 +1181,9 @@ class Agent:
                 "unlocked_for": (time.time() - opened) if opened else None,
             }
 
-        if cmd == "lock":
+        if cmd in ("lock", "forget"):
+            if cmd == "forget":
+                self.fingerprint.forget()
             self.cancel_delivery()
             self.vault.lock()
             self.unlocked_since = None
@@ -1198,21 +1203,39 @@ class Agent:
             if self.lock_monitor.poll():
                 raise LockedError("screen is locked or lock monitoring is unavailable")
             generation = self.lock_generation
-            password = ask_password(self.vault.database,
-                                    self.cfg.get("pinentry"), self.cfg)
+            enabled = self.cfg.get("fingerprint_unlock") is True
+            password = None
+            if enabled and self.fingerprint.channel is not None:
+                password = self.fingerprint.retrieve()
+            scanned = password is not None
+            if not scanned:
+                self.expire_if_idle()
+                if generation != self.lock_generation or self.lock_monitor.poll():
+                    raise LockedError("screen locked while unlocking")
+                password = ask_password(self.vault.database,
+                                        self.cfg.get("pinentry"), self.cfg)
+            opened = False
             try:
                 self.expire_if_idle()
                 if generation != self.lock_generation or self.lock_monitor.poll():
                     raise LockedError("screen locked while unlocking")
+                # Vault.unlock wipes its input before returning. Stage it privately
+                # first and discard the helper on every unsuccessful unlock.
+                if enabled and not scanned and not self.fingerprint.remember(password):
+                    notify("KeePass Picker", "Fingerprint unlock unavailable. Using password only.")
                 self.last_activity = self.unlocked_since = time.monotonic()
                 self.vault.unlock(password)
+                opened = True
             finally:
                 if isinstance(password, bytearray):
                     for i in range(len(password)):
                         password[i] = 0
                 del password
+                if enabled and not opened:
+                    self.fingerprint.forget()
             self.expire_if_idle()
             if generation != self.lock_generation:
+                self.fingerprint.forget()
                 self.vault.lock()
                 raise LockedError("screen locked while unlocking")
             self.require_unlocked()
@@ -1526,6 +1549,8 @@ class Agent:
         self.config_stamp = stamp
         self.cfg = load_config()
         self.usage = self.load_usage()
+        if not self.cfg["fingerprint_unlock"] or self.cfg["database"] != self.vault.database:
+            self.fingerprint.forget()
         if self.cfg["database"] != self.vault.database:
             self.cancel_delivery()
             self.vault.lock()
@@ -1611,6 +1636,9 @@ class Agent:
             while True:
                 self.expire_if_idle()
                 self.publish()
+                if not self.lock_monitor.ready:
+                    log("desktop lock monitor disconnected; ending session")
+                    return
                 if not self.owns(path):
                     # Our socket was removed or replaced -- the runtime dir was
                     # cleared, or another agent took over. Do not linger holding
@@ -1629,6 +1657,7 @@ class Agent:
             signal.setitimer(signal.ITIMER_REAL, 0)
             signal.signal(signal.SIGALRM, previous_alarm)
             self.lock_monitor.close()
+            self.fingerprint.forget()
             server.close()
             self.cancel_delivery()
             self.vault.lock()

@@ -13,6 +13,7 @@
 #   keepass-picker-ctl fill <entry-path> <expect-window>
 #   keepass-picker-ctl target
 #   keepass-picker-ctl lock
+#   keepass-picker-ctl forget             # lock and erase fingerprint cache
 #   keepass-picker-ctl configure          # pick the database
 #   keepass-picker-ctl preflight
 
@@ -218,6 +219,7 @@ case "$cmd" in
   status)    send '{"cmd":"status"}' ;;
   unlock)    send '{"cmd":"unlock"}' 300 ;;
   lock)      send '{"cmd":"lock"}' ;;
+  forget)    send '{"cmd":"forget"}' ;;
   reload)    send '{"cmd":"reload"}' ;;
   target)    send '{"cmd":"target"}' ;;
   search)

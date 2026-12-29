@@ -67,6 +67,7 @@ run_step "shellcheck-free syntax check on bin/"             bash -c \
      bin/*.py bin/keepass-agent bin/keepass-picker-insert'
 run_step "delivery security" python3 -m unittest discover -s tests -p test_delivery.py
 run_step "lock security" python3 -m unittest discover -s tests -p test_locks.py
+run_step "fingerprint session" python3 -m unittest discover -s tests -p test_fingerprint.py
 
 printf '\n%-4s %-48s %-8s %s\n' "#" "STEP" "RESULT" "SECONDS"
 printf -- '%.0s-' {1..74}; echo
@@ -79,9 +80,9 @@ printf -- '%.0s-' {1..74}; echo
 printf '%-4s %-48s %-8s %s\n' "" "TOTAL" "$( ((overall == 0)) && echo PASS || echo FAIL)" "$total"
 
 # Read the suites' own footers rather than trusting a number written by hand.
-passed=$(grep -ho '^Ran [0-9]* test' "$LOG_DIR"/step-{1,2,3,4,5,9,10}.log 2>/dev/null \
+passed=$(grep -ho '^Ran [0-9]* test' "$LOG_DIR"/step-{1,2,3,4,5,9,10,11}.log 2>/dev/null \
          | awk '{s += $2} END {print s + 0}')
-failed=$(grep -hoE '(failures|errors)=[0-9]+' "$LOG_DIR"/step-{1,2,3,4,5,9,10}.log 2>/dev/null \
+failed=$(grep -hoE '(failures|errors)=[0-9]+' "$LOG_DIR"/step-{1,2,3,4,5,9,10,11}.log 2>/dev/null \
          | awk -F= '{s += $2} END {print s + 0}')
 echo
 echo "python suites: $passed tests ran, $failed failed"
