@@ -20,7 +20,6 @@ import ctypes
 import errno
 import json
 import os
-import pty
 import re
 import resource
 import secrets
@@ -277,7 +276,14 @@ class Vault:
         if cli is None:
             raise LockedError(f"keepassxc-cli is not installed in {SYSTEM_BIN}")
 
-        master, slave = pty.openpty()
+        # pty.openpty's legacy fallback hides the original Linux errno.
+        try:
+            master, slave = os.openpty()
+        except OSError as exc:
+            raise LockedError(
+                f"Cannot open a terminal for KeePassXC ({exc.strerror}). "
+                "Restart the picker agent from your desktop session."
+            ) from exc
         # Disable echo before the child starts: never rely on prompt timing to
         # keep the password out of the output stream.
         attrs = termios.tcgetattr(slave)

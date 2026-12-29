@@ -327,6 +327,22 @@ class OnlyOneAgentEverRuns(AgentTestCase):
             reply = json.loads(out.decode().strip())
             self.assertTrue(reply.get("ok"), reply)
 
+    def test_orphaned_socket_recovers_and_opens_the_database(self):
+        import select
+        import signal
+        self.assertTrue(self.ctl("status")["ok"])
+        runtime = self.env["XDG_RUNTIME_DIR"]
+        pid, = agent_pids(runtime)
+        fd = os.pidfd_open(pid)
+        try:
+            signal.pidfd_send_signal(fd, signal.SIGKILL)
+            self.assertTrue(select.select([fd], [], [], 5)[0])
+        finally:
+            os.close(fd)
+        self.assertTrue(os.path.exists(os.path.join(runtime, "keepass-picker", "agent.sock")))
+        self.unlocked()
+        self.assertEqual(paths(self.ctl("search", "Plain")), ["/Plain"])
+
     def test_the_log_records_no_socket_fight(self):
         self.ctl("status")
         time.sleep(1)

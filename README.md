@@ -25,6 +25,11 @@ Omarchy Quattro with third-party shell plugins enabled and a Hyprland
 compositor advertising `hyprland_lock_notifier_v1`. If the agent cannot
 monitor lock events, it refuses to unlock.
 
+The first request starts `keepass-picker-session.service` through the systemd
+user manager. No login script or `systemctl enable` is needed. The service
+stops with the graphical session. For startup errors, run
+`journalctl --user -u keepass-picker-session -b`.
+
 | Package | For |
 |---|---|
 | `keepassxc` | `keepassxc-cli`, which holds the vault and answers every query |

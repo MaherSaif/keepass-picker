@@ -75,6 +75,14 @@ class ValuesSpanningLinesAreNotTyped(unittest.TestCase):
 
 
 class Unlocking(VaultTestCase):
+    def test_terminal_denied_before_password_check(self):
+        with patch.object(os, "openpty", side_effect=PermissionError(13, "Permission denied")):
+            with self.assertRaisesRegex(ka.LockedError, "terminal for KeePassXC.*Permission denied"):
+                self.vault.unlock(PROBE_PASSWORD)
+        self.assertFalse(self.vault.unlocked)
+        self.vault.unlock(PROBE_PASSWORD)
+        self.assertTrue(self.vault.unlocked)
+
     def test_unlock_then_locked_state_is_reported_truthfully(self):
         self.assertFalse(self.vault.unlocked)
         self.vault.unlock(PROBE_PASSWORD)

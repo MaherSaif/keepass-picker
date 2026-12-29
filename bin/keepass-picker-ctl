@@ -117,7 +117,7 @@ os.replace(tmp, path)' "$CONFIG" "$db"
 }
 
 ensure_agent() {
-  [[ -S $SOCKET ]] && return 0
+  [[ -S $SOCKET && ${1:-} != refused ]] && return 0
   mkdir -p "$RUNTIME_DIR"
   chmod 700 "$RUNTIME_DIR"
 
@@ -133,10 +133,15 @@ ensure_agent() {
   # be reachable again.
   flock -w 5 9 || { exec 9>&-; die "timed out waiting to start keepass-agent"; }
 
+  # A killed agent can leave a socket behind. Only remove it if no agent
+  # owns the lifetime lock, including one currently binding its socket.
+  if [[ -S $SOCKET && ${1:-} == refused ]]; then
+    flock -n "$RUNTIME_DIR/agent.lock" rm -f -- "$SOCKET"
+  fi
+
   if [[ ! -S $SOCKET ]]; then
-    # 9>&- matters: without it the agent inherits the lock fd and holds the
-    # spawn lock for its whole life, so the next client blocks forever.
-    setsid "$BIN_DIR/keepass-agent" >/dev/null 2>>"$RUNTIME_DIR/agent.log" 9>&- &
+    timeout 8 "$BIN_DIR/keepass-agent" --start 9>&- ||
+      die "Could not start keepass-picker-session.service in the desktop user session"
     for _ in {1..50}; do
       [[ -S $SOCKET ]] && break
       sleep 0.1
@@ -144,17 +149,30 @@ ensure_agent() {
   fi
 
   exec 9>&-
-  [[ -S $SOCKET ]] || die "keepass-agent did not start (see $RUNTIME_DIR/agent.log)"
+  [[ -S $SOCKET ]] || die "keepass-agent did not start (see journalctl --user -u keepass-picker-session)"
 }
 
 # $2 is the reply deadline in seconds. Unlock and delivery wait for pinentry.
 send() {
+  local rc
   ensure_agent
+  exchange "$@" && return 0
+  rc=$?
+  # Retry only a failed connect, never a request already sent to the agent.
+  (( rc == 75 )) || return "$rc"
+  ensure_agent refused
+  exchange "$@"
+}
+
+exchange() {
   printf '%s\n' "$1" | /usr/bin/python3 -I -c '
 import socket, sys
 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 sock.settimeout(float(sys.argv[2]))
-sock.connect(sys.argv[1])
+try:
+    sock.connect(sys.argv[1])
+except (ConnectionRefusedError, FileNotFoundError):
+    sys.exit(75)
 sock.sendall(sys.stdin.buffer.read())
 sock.shutdown(socket.SHUT_WR)
 data = b""

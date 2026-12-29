@@ -142,6 +142,15 @@ AGENT_UNDER_TEST = '''#!/usr/bin/python3 -I
 import os
 import sys
 
+# Keep disposable agents and their environment out of the live user manager.
+if sys.argv[1:] == ["--start"]:
+    import subprocess
+    log = os.path.join(os.environ["XDG_RUNTIME_DIR"], "keepass-picker", "agent.log")
+    with open(log, "ab") as out:
+        subprocess.Popen([__file__], start_new_session=True, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=out)
+    sys.exit(0)
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import keepass_agent
 
